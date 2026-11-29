@@ -5,7 +5,7 @@ A production-hardened fork of [JPVenson/Jellyfin.Pgsql](https://github.com/JPVen
 ## Pre-Built Docker Images
 
 * **Rolling 12.4 (recommended):** `ghcr.io/dumbkid234/jellyfin.pgsql:12.4`
-* **Pinned releases:** `ghcr.io/dumbkid234/jellyfin.pgsql:12.4-5` (see [Releases](https://github.com/Dumbkid234/Jellyfin.Pgsql/releases) and [CHANGELOG.md](CHANGELOG.md))
+* **Pinned releases:** `ghcr.io/dumbkid234/jellyfin.pgsql:12.4-6` (see [Releases](https://github.com/Dumbkid234/Jellyfin.Pgsql/releases) and [CHANGELOG.md](CHANGELOG.md))
 
 ~~~bash
 docker pull ghcr.io/dumbkid234/jellyfin.pgsql:12.4
@@ -28,9 +28,11 @@ Runs once per boot (lock-free after initial setup):
 * **9 `CONCURRENTLY` Indexes + Extended Statistics:** Automatically drops any `INVALID` non-constraint indexes, verifies table existence via `to_regclass`, creates extended statistics (`stat_baseitems_dedup`), tunes `UserData` autovacuum (`0.02` scale factor), and maintains 9 non-blocking indexes covering `PeopleBaseItemMap`, `AncestorIds`, `MediaSegments`, `Peoples` (`lower("Name")`), and `BaseItems` (`ExtraType`, `OwnerId`, `SeasonId`, `(Type, Name)`, and the `PresentationUniqueKey` dedup covering index with `SeriesId`).
 
 ### Container & Backup Hardening
-* **PostgreSQL Readiness Gate (`pg_isready`):** *Why:* On hosts like Unraid where `/tmp/pg-socket` lives in volatile RAM, Jellyfin can boot a few seconds before PostgreSQL finishes creating `.s.PGSQL.5432`. `entrypoint.sh` waits up to `POSTGRES_WAIT_SECONDS` (default `30s`) for Postgres (Unix socket or TCP) before starting Jellyfin.
-* **Leaner, Patched Base Image:** Uses Debian's native APT `.asc` keyring and `/etc/os-release` (no `gnupg` or `lsb-release` bloat), installs official `postgresql-client-18`, holds `jellyfin*` packages so `jellyfin-ffmpeg` is untouched, applies Debian security upgrades, sets `DOTNET_EnableDiagnostics=0`, and uses `STOPSIGNAL SIGTERM` for clean pool shutdowns.
-* **Safe, Portable Backups:** Drains `pg_dump`/`psql` pipes concurrently to avoid 64 KB Linux pipe deadlocks, passes `--no-owner --no-privileges` so non-superuser roles can restore, restores atomically inside a single transaction, never writes `POSTGRES_PASSWORD` to `database.xml`, disables Npgsql Kerberos/GSS probes, and rotates old `.sql` backups automatically.
+* **`tini` PID 1 Zombie Reaper:** *Why:* Running Jellyfin directly as PID 1 can leave orphaned `ffmpeg` / `ffprobe` / `pg_dump` processes as `<defunct>` zombies after abrupt kills. `tini` reaps orphaned child processes automatically and forwards `SIGTERM` cleanly so `NpgsqlConnection.ClearAllPools()` runs on stop.
+* **`jemalloc` Background Memory Return (`MALLOC_CONF`):** *Why:* Official Jellyfin preloads `libjemalloc.so.2` (which ignores glibc's `MALLOC_TRIM_THRESHOLD_`). Setting `background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000` returns freed native RAM from large scans and image decoding back to the OS within 5 seconds when idle.
+* **PostgreSQL Readiness Gate (`pg_isready`) + 45s Healthcheck Start Period:** *Why:* On hosts like Unraid where `/tmp/pg-socket` lives in volatile RAM, Jellyfin can boot before PostgreSQL finishes creating `.s.PGSQL.5432`. `entrypoint.sh` waits up to `POSTGRES_WAIT_SECONDS` (default `30s`) for Postgres (Unix socket or TCP) before starting Jellyfin, and `HEALTHCHECK --start-period=45s` prevents false unhealthy alerts during boot waits.
+* **Leaner, Security-Patched Base Image:** Removes Jellyfin's `master` dev APT source before running `apt-get upgrade` (so only official Debian `trixie`/`security` patches apply and `jellyfin-ffmpeg` is held), drops `gnupg`/`lsb-release` in favor of Debian's native `.asc` keyring and `/etc/os-release`, installs `postgresql-client-18`, pre-warms the CJK/anime `fontconfig` cache (`fc-cache -f`), and sets `DOTNET_EnableDiagnostics=0`.
+* **Safe, Portable Backups:** Drains `pg_dump`/`psql` pipes concurrently to avoid 64 KB pipe deadlocks, passes `--no-owner --no-privileges` so non-superuser roles can restore, restores atomically inside a single transaction, never writes `POSTGRES_PASSWORD` to `database.xml`, disables Npgsql Kerberos/GSS probes, and rotates old `.sql` backups automatically.
 
 ## Docker Compose Example
 

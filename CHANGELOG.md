@@ -1,8 +1,10 @@
 # Changelog
 
-## 12.4-5
+## 12.4-6
+* **Added `tini` as PID 1** (`ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]`) to automatically reap orphaned `ffmpeg`/`ffprobe`/`pg_dump` zombie processes while cleanly forwarding `SIGTERM`.
+* **Tuned `jemalloc` (`MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000"`)** so native RAM freed after large scans and image decoding returns to the host OS within 5 seconds when idle.
+* **Hardened APT & base image:** Removed Jellyfin's `master` dev APT repo before `apt-get upgrade` so only official Debian security patches apply (while holding installed `jellyfin*` packages), dropped `gnupg`/`lsb-release` in favor of Debian's native `.asc` keyring and `/etc/os-release`, added `.dockerignore` + split `.csproj` restore caching, pre-warmed CJK/anime `fontconfig` cache (`fc-cache -f`), raised `HEALTHCHECK --start-period` to `45s`, and added `DOTNET_EnableDiagnostics=0`.
 * **Added `pg_isready` startup gate (`POSTGRES_WAIT_SECONDS=30`)** in `docker/entrypoint.sh` so container startups wait cleanly for PostgreSQL (Unix socket or TCP) after host reboots.
-* **Hardened `Dockerfile`:** Added `.dockerignore` and split `.csproj` restore caching; dropped `gnupg` and `lsb-release` in favor of native Debian APT `.asc` keyrings and `/etc/os-release`; switched PGDG repo to HTTPS; added safe Debian security updates (holding `jellyfin*` packages); added `DOTNET_EnableDiagnostics=0` and `STOPSIGNAL SIGTERM`.
 * **Smart CI Scheduling:** GitHub Actions checks Docker Hub's `jellyfin/jellyfin:12.4` digest daily at `06:00 UTC` and skips rebuilding unless the upstream base image changed.
 
 ## 12.4-4
