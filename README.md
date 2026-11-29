@@ -5,23 +5,32 @@ A production-hardened fork of [JPVenson/Jellyfin.Pgsql](https://github.com/JPVen
 ## Pre-Built Docker Images
 
 * **Rolling 12.4 (recommended):** `ghcr.io/dumbkid234/jellyfin.pgsql:12.4`
-* **Pinned releases:** `ghcr.io/dumbkid234/jellyfin.pgsql:12.4-4` (see [Releases](https://github.com/Dumbkid234/Jellyfin.Pgsql/releases))
+* **Pinned releases:** `ghcr.io/dumbkid234/jellyfin.pgsql:12.4-5` (see [Releases](https://github.com/Dumbkid234/Jellyfin.Pgsql/releases) and [CHANGELOG.md](CHANGELOG.md))
 
 ~~~bash
 docker pull ghcr.io/dumbkid234/jellyfin.pgsql:12.4
 ~~~
 
-*(GitHub Actions checks Docker Hub daily and automatically rebuilds `:12.4` only when the upstream `jellyfin/jellyfin:12.4` digest changes).*
+*(GitHub Actions checks Docker Hub daily at `06:00 UTC` and automatically rebuilds `:12.4` only when the upstream `jellyfin/jellyfin:12.4` digest actually changes).*
 
-## Key Fixes & Optimizations Included
+## What Changed & Why
 
-* **Jellyfin 12.4 & .NET 10 Native:** Compiled against Jellyfin `12.4.0` packages and `Npgsql.EntityFrameworkCore.PostgreSQL 10.0.3`, with build-time DLL deduplication and `postgresql-client-18` for `pg_dump` / `psql`.
-* **Non-MARS Query Buffering (`BufferingExecutionStrategy`):** Buffers `NpgsqlDataReader` results while still allowing Jellyfin's user-initiated `BeginTransaction()` calls, preventing `NpgsqlOperationInProgressException` during migrations (such as `MigrateRatingLevels`) and runtime loops.
-* **Adaptive `SingleQuery` / `SplitQuery` + `ILIKE` Interceptor:** Runs bounded `Take(...)` paged queries with up to 4 lightweight includes (`UserData`, `Images`, `LinkedChildren`, `BaseItemProviders`) as `SingleQuery` (5x–12x faster paged sweeps for Maintainerr and library browsing), while forcing `SplitQuery` (stripping hardcoded `.AsSingleQuery()`) on unpaged queries or heavy includes (`MediaStreams`, `Chapters`, `Trickplay`, `People`, `ItemValues`, `Attachments`) to prevent Cartesian OOM spikes. Also rewrites `EF.Functions.Like` to `NpgsqlDbFunctionsExtensions.ILike` for case-insensitive trigram searches.
-* **SQLite Compatibility & `STRICT` UUID Aggregates:** Enables Npgsql `ReverseNullOrdering` (`NULLS LAST` on `DatePlayed` / `NextUp`), disables `-infinity`/`infinity` `DateTime` conversions (with a one-time automatic startup migration for legacy `-infinity` rows), fixes `DateTimeKind.Unspecified` UTC conversion, and ensures `STRICT` PostgreSQL `min(uuid)` / `max(uuid)` aggregates (4x–10x faster `GROUP BY` deduplication).
-* **SQLite Sibling Plugin Bridge:** Calls `SQLitePCL.Batteries_V2.Init()` on provider startup so SQLite-based plugins like **Playback Reporting** run cleanly alongside PostgreSQL.
-* **Self-Healing Startup Engine:** Automatically verifies advisory-locked `BEFORE INSERT` deduplication triggers (`BaseItemProviders`, `UserData`, `KeyframeData`), drops any `INVALID` non-constraint indexes before creation, tunes `UserData` autovacuum, adds `BaseItems` extended statistics (`stat_baseitems_dedup`), and creates 9 `CONCURRENTLY` indexes covering `PeopleBaseItemMap`, `AncestorIds`, `MediaSegments`, `Peoples` (`lower("Name")`), and `BaseItems` (`ExtraType`, `OwnerId`, `SeasonId`, `(Type, Name)`, and the `PresentationUniqueKey` dedup covering index).
-* **Safe, Portable Backups & Restores:** Drains `pg_dump` / `psql` pipes concurrently to prevent 64 KB pipe deadlocks, omits role ownership (`--no-owner --no-privileges`) so non-superuser roles can restore, restores atomically inside a single transaction, disables Npgsql Kerberos/GSS probes, and rotates old backups automatically.
+### Runtime & Plugin Fixes
+* **Jellyfin 12.4 & .NET 10 Native:** Compiled against Jellyfin `12.4.0` packages and `Npgsql.EntityFrameworkCore.PostgreSQL 10.0.3` (EF Core 10 broke Npgsql 9.x with `MissingMethodException: ArgumentIsEmpty`). Duplicate `Microsoft.*` and `Jellyfin.*` DLLs are pruned at build time so `AssemblyLoadContext` never collides with the host server.
+* **Non-MARS Query Buffering (`BufferingExecutionStrategy`):** *Why:* SQLite allows running an `UPDATE` while iterating an open `SELECT` reader (used by Jellyfin's `MigrateRatingLevels` routine), whereas PostgreSQL throws `NpgsqlOperationInProgressException`. Standard EF Core retry strategies reject Jellyfin's `BeginTransaction()` calls. `BufferingExecutionStrategy` buffers readers in RAM without rejecting user-initiated transactions.
+* **Adaptive `SingleQuery` / `SplitQuery` + `ILIKE` Interceptor:** *Why:* Global `SplitQuery` prevented 20+ GB Cartesian OOM spikes on heavy BoxSet/MediaStream scans, **but** caused paged `GET /Items?Limit=500` sweeps (like Maintainerr) to re-run the heavy `BaseItems` deduplication subquery 4–5 times per page. The adaptive interceptor runs bounded `Take(...)` queries with up to 4 lightweight includes (`UserData`, `Images`, `LinkedChildren`, `BaseItemProviders`) as `SingleQuery` (**5x–12x faster** paged sweeps), while forcing `SplitQuery` (and stripping hardcoded `.AsSingleQuery()`) on unpaged queries or heavy includes (`MediaStreams`, `Chapters`, `Trickplay`, `People`, `ItemValues`, `Attachments`). It also rewrites `EF.Functions.Like` to `NpgsqlDbFunctionsExtensions.ILike` so text search is case-insensitive like SQLite and uses GIN trigram indexes.
+* **SQLite Compatibility & `STRICT` UUID Aggregates:** *Why:* PostgreSQL sorts `NULL`s opposite to SQLite (breaking `NextUp` / `DatePlayed`), converts `DateTime.MinValue` to `-infinity` (breaking SQL date math and chapter reads), and lacks built-in `min(uuid)`/`max(uuid)` aggregates. This fork enables Npgsql `ReverseNullOrdering`, disables `-infinity` conversions (with a one-time startup migration for legacy `-infinity` rows), preserves `DateTimeKind.Unspecified` as UTC without shifting by local timezone, and installs `STRICT` `min(uuid)`/`max(uuid)` functions (**4x–10x faster** `HashAggregate`).
+* **SQLite Sibling Plugin Bridge (`SQLitePCL.Batteries_V2.Init()`):** *Why:* When Jellyfin runs on PostgreSQL, core never initializes SQLite, causing SQLite-based plugins like **Playback Reporting** to crash with `You need to call SQLitePCL.raw.SetProvider()`. Initializing SQLite once in the provider constructor fixes all SQLite-dependent plugins automatically.
+
+### Self-Healing Database Engine (`EnsurePostgresOptimizations`)
+Runs once per boot (lock-free after initial setup):
+* **Advisory-Locked `BEFORE INSERT` Deduplication Triggers:** Protects `BaseItemProviders`, `UserData`, and `KeyframeData` against upstream Jellyfin `23505` duplicate-key crashes during on-demand metadata refreshes, concurrent playback progress writes, and Trickplay extraction.
+* **9 `CONCURRENTLY` Indexes + Extended Statistics:** Automatically drops any `INVALID` non-constraint indexes, verifies table existence via `to_regclass`, creates extended statistics (`stat_baseitems_dedup`), tunes `UserData` autovacuum (`0.02` scale factor), and maintains 9 non-blocking indexes covering `PeopleBaseItemMap`, `AncestorIds`, `MediaSegments`, `Peoples` (`lower("Name")`), and `BaseItems` (`ExtraType`, `OwnerId`, `SeasonId`, `(Type, Name)`, and the `PresentationUniqueKey` dedup covering index with `SeriesId`).
+
+### Container & Backup Hardening
+* **PostgreSQL Readiness Gate (`pg_isready`):** *Why:* On hosts like Unraid where `/tmp/pg-socket` lives in volatile RAM, Jellyfin can boot a few seconds before PostgreSQL finishes creating `.s.PGSQL.5432`. `entrypoint.sh` waits up to `POSTGRES_WAIT_SECONDS` (default `30s`) for Postgres (Unix socket or TCP) before starting Jellyfin.
+* **Leaner, Patched Base Image:** Uses Debian's native APT `.asc` keyring and `/etc/os-release` (no `gnupg` or `lsb-release` bloat), installs official `postgresql-client-18`, holds `jellyfin*` packages so `jellyfin-ffmpeg` is untouched, applies Debian security upgrades, sets `DOTNET_EnableDiagnostics=0`, and uses `STOPSIGNAL SIGTERM` for clean pool shutdowns.
+* **Safe, Portable Backups:** Drains `pg_dump`/`psql` pipes concurrently to avoid 64 KB Linux pipe deadlocks, passes `--no-owner --no-privileges` so non-superuser roles can restore, restores atomically inside a single transaction, never writes `POSTGRES_PASSWORD` to `database.xml`, disables Npgsql Kerberos/GSS probes, and rotates old `.sql` backups automatically.
 
 ## Docker Compose Example
 
@@ -47,11 +56,13 @@ services:
       - POSTGRES_DB=jellyfin
       - POSTGRES_USER=jellyfin
       - POSTGRES_PASSWORD=changeme
-      # Optional tuning overrides:
+      # Optional overrides:
       # - POSTGRES_COMMAND_TIMEOUT=120
       # - POSTGRES_SSLMODE=Prefer
       # - POSTGRES_JIT=off
       # - POSTGRES_SYNCHRONOUS_COMMIT=off
+      # - POSTGRES_WAIT_SECONDS=30
+      # - UMASK=022
     volumes:
       - ./config:/config
       - ./cache:/cache
@@ -70,8 +81,10 @@ services:
 | `POSTGRES_PORT` | `5432` | PostgreSQL port |
 | `POSTGRES_DB` | `jellyfin` | Database name |
 | `POSTGRES_USER` | `jellyfin` | PostgreSQL role/username |
-| `POSTGRES_PASSWORD` | *(required)* | Database password (never written to `database.xml`) |
+| `POSTGRES_PASSWORD` | *(required)* | Database password (read from env at runtime; never written to `database.xml`) |
 | `POSTGRES_SSLMODE` | `Prefer` | `Disable`, `Allow`, `Prefer`, `Require`, `VerifyCA`, `VerifyFull` |
 | `POSTGRES_COMMAND_TIMEOUT` | `120` | Query timeout in seconds (`0` = unlimited) |
-| `POSTGRES_JIT` | `off` | Set to `on` to re-enable PostgreSQL JIT |
+| `POSTGRES_JIT` | `off` | Set to `on` to re-enable PostgreSQL JIT (disabled by default to avoid query stalls) |
 | `POSTGRES_SYNCHRONOUS_COMMIT` | `off` | Set to `on` for strict per-transaction synchronous WAL flushes |
+| `POSTGRES_WAIT_SECONDS` | `30` | Max seconds `entrypoint.sh` waits via `pg_isready` for Postgres at startup |
+| `UMASK` | *(system)* | Optional file creation mask (e.g. `022`) |
