@@ -1,0 +1,10 @@
+.git
+.github
+.devcontainer
+.vscode
+jellyfin
+README.md
+LICENSE
+**/bin
+**/obj
+*.tmp
