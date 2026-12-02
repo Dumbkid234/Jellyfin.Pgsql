@@ -47,9 +47,11 @@ XML
     # Wait up to 30s for PostgreSQL (works for both /var/run/postgresql Unix socket and TCP)
     WAIT_MAX="${POSTGRES_WAIT_SECONDS:-30}"
     if command -v pg_isready >/dev/null 2>&1; then
+        PG_READY=0
         for i in $(seq 1 "$WAIT_MAX"); do
             if pg_isready -h "$PGHOST" -p "$PGPORT" -U "$PGUSER" -d "$PGDATABASE" -q; then
                 echo "[PgSQL] PostgreSQL ready at ${PGHOST}:${PGPORT} (database: ${PGDATABASE})."
+                PG_READY=1
                 break
             fi
             if [ "$i" -eq 1 ]; then
@@ -57,6 +59,9 @@ XML
             fi
             sleep 1
         done
+        if [ "$PG_READY" -ne 1 ]; then
+            echo "[PgSQL] WARNING: PostgreSQL not ready after ${WAIT_MAX}s; starting Jellyfin anyway."
+        fi
     fi
 fi
 

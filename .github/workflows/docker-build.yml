@@ -125,7 +125,10 @@ jobs:
             test -x /usr/bin/tini
             bash -n /entrypoint.sh
             test -f /opt/jellyfin-pgsql/Jellyfin.Plugin.Pgsql.dll
-            ! ls /opt/jellyfin-pgsql/Microsoft.EntityFrameworkCore* /opt/jellyfin-pgsql/Jellyfin.Controller* /opt/jellyfin-pgsql/SQLitePCLRaw* 2>/dev/null
+            if ls /opt/jellyfin-pgsql/Microsoft.EntityFrameworkCore* /opt/jellyfin-pgsql/Jellyfin.Controller* /opt/jellyfin-pgsql/SQLitePCLRaw* 2>/dev/null; then
+              echo "Unpruned host DLLs found in /opt/jellyfin-pgsql" >&2
+              exit 1
+            fi
           '
 
       - name: Push verified image

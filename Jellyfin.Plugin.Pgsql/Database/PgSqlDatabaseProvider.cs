@@ -32,6 +32,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     private static int _indexOptState;
     private static long _nextIndexAttemptTicks;
     private static int _reverseNullLogged;
+    private static string? _optConnString;
     private readonly ILogger<PgSqlDatabaseProvider> _logger;
     private readonly IApplicationPaths _applicationPaths;
     private DatabaseConfigurationOptions? _databaseConfiguration;
@@ -73,7 +74,8 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
         var safeConn = new NpgsqlConnectionStringBuilder(connectionBuilder.ToString()) { Password = null }.ToString();
         _logger.LogInformation("PostgreSQL connection string: {ConnectionString}", safeConn);
 
-        EnsurePostgresOptimizations(connectionBuilder.ToString());
+        _optConnString = connectionBuilder.ToString();
+        EnsurePostgresOptimizations(_optConnString, runIndexesInBackground: true);
 
         options
             .UseNpgsql(connectionBuilder.ToString(), pgSqlOptions =>
@@ -115,6 +117,19 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public async Task RunScheduledOptimisation(CancellationToken cancellationToken)
     {
+        var optConnString = Volatile.Read(ref _optConnString);
+        if (optConnString is not null)
+        {
+            Interlocked.CompareExchange(ref _coreOptState, 0, 2);
+            Interlocked.CompareExchange(ref _indexOptState, 0, 2);
+            Interlocked.Exchange(ref _nextCoreAttemptTicks, 0);
+            Interlocked.Exchange(ref _nextIndexAttemptTicks, 0);
+            if (EnsurePostgresOptimizations(optConnString, runIndexesInBackground: false))
+            {
+                await EnsurePostgresIndexesAsync(optConnString, cancellationToken).ConfigureAwait(false);
+            }
+        }
+
         if (DbContextFactory is null)
         {
             return;
@@ -165,6 +180,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
+        configurationBuilder.Properties<DateTime>().HaveConversion<UtcDateTimeConverter>();
     }
 
     private static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
@@ -470,6 +486,16 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
         return cb;
     }
 
+    private sealed class UtcDateTimeConverter : ValueConverter<DateTime, DateTime>
+    {
+        public UtcDateTimeConverter()
+            : base(
+                v => v.Kind == DateTimeKind.Utc ? v : (v.Kind == DateTimeKind.Local ? v.ToUniversalTime() : DateTime.SpecifyKind(v, DateTimeKind.Utc)),
+                v => DateTime.SpecifyKind(v, DateTimeKind.Utc))
+        {
+        }
+    }
+
     private sealed class ForceSplitQueryInterceptor : IQueryExpressionInterceptor
     {
         public static readonly ForceSplitQueryInterceptor Instance = new();
@@ -583,22 +609,22 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
         }
     }
 
-    private void EnsurePostgresOptimizations(string connectionString)
+    private bool EnsurePostgresOptimizations(string connectionString, bool runIndexesInBackground = true)
     {
         if (Volatile.Read(ref _coreOptState) == 2)
         {
-            EnsurePostgresIndexesAsync(connectionString);
-            return;
+            if (runIndexesInBackground) { _ = EnsurePostgresIndexesAsync(connectionString); }
+            return true;
         }
 
         if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _nextCoreAttemptTicks))
         {
-            return;
+            return false;
         }
 
         if (Interlocked.CompareExchange(ref _coreOptState, 1, 0) != 0)
         {
-            return;
+            return false;
         }
 
         try
@@ -613,7 +639,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                 {
                     Interlocked.Exchange(ref _nextCoreAttemptTicks, DateTime.UtcNow.AddSeconds(5).Ticks);
                     Volatile.Write(ref _coreOptState, 0);
-                    return;
+                    return false;
                 }
             }
 
@@ -692,44 +718,47 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
             }
 
             Volatile.Write(ref _coreOptState, 2);
-            EnsurePostgresIndexesAsync(connectionString);
+            if (runIndexesInBackground) { _ = EnsurePostgresIndexesAsync(connectionString); }
+            return true;
         }
         catch (PostgresException pgEx) when (pgEx.SqlState == "42501")
         {
             Volatile.Write(ref _coreOptState, 2);
             _logger.LogWarning(pgEx, "[PgSQL] Insufficient privileges for automatic PostgreSQL DDL; skipping for this boot.");
+            return false;
         }
         catch (Exception ex)
         {
             Interlocked.Exchange(ref _nextCoreAttemptTicks, DateTime.UtcNow.AddMinutes(30).Ticks);
             Volatile.Write(ref _coreOptState, 0);
-            _logger.LogWarning(ex, "[PgSQL] Could not verify PostgreSQL core optimizations; retrying in 30 minutes.");
+            _logger.LogWarning(ex, "[PgSQL] Could not verify PostgreSQL core optimizations; will retry on the next scheduled database optimisation or restart.");
+            return false;
         }
     }
 
-    private void EnsurePostgresIndexesAsync(string connectionString)
+    private Task EnsurePostgresIndexesAsync(string connectionString, CancellationToken cancellationToken = default)
     {
         if (Volatile.Read(ref _indexOptState) == 2)
         {
-            return;
+            return Task.CompletedTask;
         }
 
         if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _nextIndexAttemptTicks))
         {
-            return;
+            return Task.CompletedTask;
         }
 
         if (Interlocked.CompareExchange(ref _indexOptState, 1, 0) != 0)
         {
-            return;
+            return Task.CompletedTask;
         }
 
-        _ = Task.Run(async () =>
+        return Task.Run(async () =>
         {
             try
             {
                 await using var conn = new NpgsqlConnection(connectionString);
-                await conn.OpenAsync().ConfigureAwait(false);
+                await conn.OpenAsync(cancellationToken).ConfigureAwait(false);
 
                 var invalidIndexes = new List<string>();
                 await using (var invCmd = conn.CreateCommand())
@@ -798,6 +827,11 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                 Volatile.Write(ref _indexOptState, 2);
                 _logger.LogInformation("[PgSQL] Verified PostgreSQL triggers, UUID aggregates, autovacuum settings, and composite indexes.");
             }
+            catch (OperationCanceledException)
+            {
+                Volatile.Write(ref _indexOptState, 0);
+                throw;
+            }
             catch (PostgresException pgEx) when (pgEx.SqlState == "42501")
             {
                 Volatile.Write(ref _indexOptState, 2);
@@ -807,8 +841,8 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
             {
                 Interlocked.Exchange(ref _nextIndexAttemptTicks, DateTime.UtcNow.AddMinutes(30).Ticks);
                 Volatile.Write(ref _indexOptState, 0);
-                _logger.LogWarning(ex, "[PgSQL] Could not verify PostgreSQL indexes; retrying in 30 minutes.");
+                _logger.LogWarning(ex, "[PgSQL] Could not verify PostgreSQL indexes; will retry on the next scheduled database optimisation or restart.");
             }
-        });
+        }, cancellationToken);
     }
 }
