@@ -4,10 +4,14 @@ on:
   push:
     branches: [ "feature/12.0_unstable", "main" ]
     tags: [ "[0-9]*.*" ]
+    paths-ignore: [ "**.md", "LICENSE" ]
   schedule:
-    # Check once daily at 06:00 UTC; only rebuilds if jellyfin/jellyfin:12.4 actually changed
     - cron: "0 6 * * *"
   workflow_dispatch:
+
+concurrency:
+  group: docker-publish-${{ startsWith(github.ref, 'refs/tags/') && github.ref || 'rolling' }}
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -18,67 +22,67 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
 
       - name: Log in to GHCR
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Check if upstream jellyfin/jellyfin base image changed
+      - name: Check upstream digest and weekly apt refresh
         id: check
         run: |
           BASE_TAG=$(awk '/^FROM jellyfin\/jellyfin:/{sub(/^FROM /,""); print $1; exit}' Dockerfile)
+          APT_WEEK=$(date -u +%G-W%V)
           echo "base_image=${BASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "apt_refresh=${APT_WEEK}" >> "$GITHUB_OUTPUT"
 
-          # Resolve current linux/amd64 digest of upstream jellyfin/jellyfin
           RAW=$(docker buildx imagetools inspect --raw "docker.io/${BASE_TAG}")
           UPSTREAM_DIGEST=$(echo "$RAW" | jq -r '(.manifests[]? | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest) // empty' | head -n1)
           if [ -z "$UPSTREAM_DIGEST" ]; then
             UPSTREAM_DIGEST=$(docker buildx imagetools inspect "docker.io/${BASE_TAG}" | awk '/^Digest:/{print $2; exit}')
           fi
           echo "upstream_digest=${UPSTREAM_DIGEST}" >> "$GITHUB_OUTPUT"
-          echo "Upstream ${BASE_TAG} amd64 digest: ${UPSTREAM_DIGEST}"
+          echo "Upstream ${BASE_TAG} amd64 digest: ${UPSTREAM_DIGEST} (apt_refresh=${APT_WEEK})"
 
-          # Always build on pushes, tags, or manual runs
           if [ "${GITHUB_EVENT_NAME}" != "schedule" ]; then
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
-          # On scheduled runs, read the recorded base digest from our published GHCR image (no image pull)
           JF_VER="${BASE_TAG#jellyfin/jellyfin:}"
           TOKEN=$(curl -fsSL "https://ghcr.io/token?scope=repository:dumbkid234/jellyfin.pgsql:pull" | jq -r '.token')
           MANIFEST=$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
             -H "Accept: application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
             "https://ghcr.io/v2/dumbkid234/jellyfin.pgsql/manifests/${JF_VER}" 2>/dev/null || true)
 
-          # If OCI index (manifest list), follow the linux/amd64 manifest
-          AMD64_MANIFEST_DIGEST=$(echo "$MANIFEST" | jq -r '(.manifests[]? | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest) // empty' | head -n1)
-          if [ -n "$AMD64_MANIFEST_DIGEST" ]; then
+          AMD64_DIGEST=$(echo "$MANIFEST" | jq -r '(.manifests[]? | select(.platform.os=="linux" and .platform.architecture=="amd64") | .digest) // empty' | head -n1)
+          if [ -n "$AMD64_DIGEST" ]; then
             MANIFEST=$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
               -H "Accept: application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json" \
-              "https://ghcr.io/v2/dumbkid234/jellyfin.pgsql/manifests/${AMD64_MANIFEST_DIGEST}" 2>/dev/null || true)
+              "https://ghcr.io/v2/dumbkid234/jellyfin.pgsql/manifests/${AMD64_DIGEST}" 2>/dev/null || true)
           fi
 
           CONFIG_DIGEST=$(echo "$MANIFEST" | jq -r '.config.digest // empty')
           CURRENT_DIGEST=""
+          CURRENT_WEEK=""
           if [ -n "$CONFIG_DIGEST" ]; then
-            CURRENT_DIGEST=$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" \
-              "https://ghcr.io/v2/dumbkid234/jellyfin.pgsql/blobs/${CONFIG_DIGEST}" | jq -r '.config.Labels["org.opencontainers.image.base.digest"] // empty')
+            CFG=$(curl -fsSL -H "Authorization: Bearer ${TOKEN}" "https://ghcr.io/v2/dumbkid234/jellyfin.pgsql/blobs/${CONFIG_DIGEST}")
+            CURRENT_DIGEST=$(echo "$CFG" | jq -r '.config.Labels["org.opencontainers.image.base.digest"] // empty')
+            CURRENT_WEEK=$(echo "$CFG" | jq -r '.config.Labels["io.dumbkid234.apt-refresh"] // empty')
           fi
-          echo "Published image base digest: ${CURRENT_DIGEST:-<none>}"
+          echo "Published digest=${CURRENT_DIGEST:-<none>} apt_refresh=${CURRENT_WEEK:-<none>}"
 
-          if [ -n "$UPSTREAM_DIGEST" ] && [ "$UPSTREAM_DIGEST" = "$CURRENT_DIGEST" ]; then
-            echo "Upstream Jellyfin image unchanged. Skipping rebuild."
+          if [ -n "$UPSTREAM_DIGEST" ] && [ "$UPSTREAM_DIGEST" = "$CURRENT_DIGEST" ] && [ "$APT_WEEK" = "$CURRENT_WEEK" ]; then
+            echo "Base image and weekly apt refresh unchanged. Skipping rebuild."
             echo "should_build=false" >> "$GITHUB_OUTPUT"
           else
-            echo "Upstream Jellyfin image updated! Triggering rebuild."
+            echo "Rebuild required."
             echo "should_build=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -91,41 +95,57 @@ jobs:
             TAG="${GITHUB_REF#refs/tags/}"
             JF_VER="${TAG%%-*}"
             echo "jf_ver=${JF_VER}" >> "$GITHUB_OUTPUT"
-            {
-              echo "list<<EOF"
-              echo "${BASE}:${TAG}"
-              echo "${BASE}:${JF_VER}"
-              echo "${BASE}:latest"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
+            printf "list<<EOF\n%s:%s\n%s:%s\n%s:latest\nEOF\n" "$BASE" "$TAG" "$BASE" "$JF_VER" "$BASE" >> "$GITHUB_OUTPUT"
           else
             JF_VER="${{ steps.check.outputs.base_image }}"
             JF_VER="${JF_VER#jellyfin/jellyfin:}"
             echo "jf_ver=${JF_VER}" >> "$GITHUB_OUTPUT"
-            {
-              echo "list<<EOF"
-              echo "${BASE}:${JF_VER}"
-              echo "${BASE}:latest"
-              echo "EOF"
-            } >> "$GITHUB_OUTPUT"
+            printf "list<<EOF\n%s:%s\n%s:latest\nEOF\n" "$BASE" "$JF_VER" "$BASE" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Build and push image
+      - name: Build smoke-test image
         if: steps.check.outputs.should_build == 'true'
-        uses: docker/build-push-action@v5
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          load: true
+          push: false
+          provenance: false
+          tags: jellyfin-pgsql:smoke
+          build-args: APT_REFRESH=${{ steps.check.outputs.apt_refresh }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max,ignore-error=true
+
+      - name: Smoke-test container
+        if: steps.check.outputs.should_build == 'true'
+        run: |
+          docker run --rm --entrypoint bash jellyfin-pgsql:smoke -euo pipefail -c '
+            pg_dump --version | grep -Eq "PostgreSQL\) 18\."
+            psql --version | grep -Eq "PostgreSQL\) 18\."
+            test -x /usr/bin/tini
+            bash -n /entrypoint.sh
+            test -f /opt/jellyfin-pgsql/Jellyfin.Plugin.Pgsql.dll
+            ! ls /opt/jellyfin-pgsql/Microsoft.EntityFrameworkCore* /opt/jellyfin-pgsql/Jellyfin.Controller* /opt/jellyfin-pgsql/SQLitePCLRaw* 2>/dev/null
+          '
+
+      - name: Push verified image
+        if: steps.check.outputs.should_build == 'true'
+        uses: docker/build-push-action@v7
         with:
           context: .
           push: true
+          build-args: APT_REFRESH=${{ steps.check.outputs.apt_refresh }}
           cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-to: type=gha,mode=max,ignore-error=true
           labels: |
             org.opencontainers.image.base.name=docker.io/${{ steps.check.outputs.base_image }}
             org.opencontainers.image.base.digest=${{ steps.check.outputs.upstream_digest }}
+            io.dumbkid234.apt-refresh=${{ steps.check.outputs.apt_refresh }}
           tags: ${{ steps.tags.outputs.list }}
 
       - name: Create GitHub Release
         if: steps.check.outputs.should_build == 'true' && startsWith(github.ref, 'refs/tags/')
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
           make_latest: true

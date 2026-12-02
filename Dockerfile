@@ -13,8 +13,9 @@ RUN dotnet publish Jellyfin.Plugin.Pgsql/Jellyfin.Plugin.Pgsql.csproj -c Release
 FROM jellyfin/jellyfin:12.4
 
 ENV DOTNET_EnableDiagnostics=0 \
-    MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000"
+    MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:0"
 
+ARG APT_REFRESH=0
 RUN set -eux; \
     rm -f /etc/apt/sources.list.d/jellyfin*; \
     install -d -m 0755 /etc/apt/keyrings; \

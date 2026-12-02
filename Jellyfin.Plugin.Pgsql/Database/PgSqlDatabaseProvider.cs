@@ -27,7 +27,11 @@ namespace Jellyfin.Plugin.Pgsql.Database;
 public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 {
     private const string BackupFolderName = "PgsqlBackups";
-    private static int _optimizationsVerified;
+    private static int _coreOptState;
+    private static long _nextCoreAttemptTicks;
+    private static int _indexOptState;
+    private static long _nextIndexAttemptTicks;
+    private static int _reverseNullLogged;
     private readonly ILogger<PgSqlDatabaseProvider> _logger;
     private readonly IApplicationPaths _applicationPaths;
     private DatabaseConfigurationOptions? _databaseConfiguration;
@@ -77,9 +81,24 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                 pgSqlOptions.MigrationsAssembly(GetType().Assembly.FullName);
                 pgSqlOptions.ExecutionStrategy(dependencies => new BufferingExecutionStrategy(dependencies));
                 pgSqlOptions.UseQuerySplittingBehavior(QuerySplittingBehavior.SplitQuery);
-                pgSqlOptions.GetType()
-                    .GetMethod("ReverseNullOrdering", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
-                    ?.Invoke(pgSqlOptions, new object[] { true });
+                var reverseNullMethod = pgSqlOptions.GetType().GetMethod(
+                    "ReverseNullOrdering",
+                    BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public,
+                    binder: null,
+                    types: new[] { typeof(bool) },
+                    modifiers: null);
+                if (reverseNullMethod is null)
+                {
+                    if (Interlocked.Exchange(ref _reverseNullLogged, 1) == 0)
+                    {
+                        _logger.LogWarning("[PgSQL] Npgsql ReverseNullOrdering(bool) not found; NULL sort order will differ from SQLite.");
+                    }
+                }
+                else
+                {
+                    reverseNullMethod.Invoke(pgSqlOptions, new object[] { true });
+                }
+
                 pgSqlOptions.CommandTimeout(connectionBuilder.CommandTimeout);
             })
             .AddInterceptors(ForceSplitQueryInterceptor.Instance)
@@ -107,6 +126,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
             if (context.Database.IsNpgsql())
             {
                 var hasItems = await context.BaseItems.AnyAsync(e => !e.IsFolder && e.Type != "PLACEHOLDER", cancellationToken).ConfigureAwait(false);
+                context.Database.SetCommandTimeout(TimeSpan.FromMinutes(30));
                 await context.Database.ExecuteSqlRawAsync(hasItems ? "VACUUM ANALYZE" : "VACUUM", cancellationToken).ConfigureAwait(false);
                 _logger.LogInformation("PostgreSQL database optimized successfully");
             }
@@ -147,6 +167,56 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     {
     }
 
+    private static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
+        string fileName,
+        IEnumerable<string> args,
+        IDictionary<string, string?> env,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+
+        var psi = new ProcessStartInfo(fileName)
+        {
+            UseShellExecute = false,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+        foreach (var arg in args)
+        {
+            psi.ArgumentList.Add(arg);
+        }
+
+        foreach (var (key, val) in env)
+        {
+            psi.Environment[key] = val;
+        }
+
+        using var process = Process.Start(psi) ?? throw new InvalidOperationException($"Failed to start {fileName}");
+        using var registration = cancellationToken.Register(static state =>
+        {
+            var proc = (Process)state!;
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                }
+            }
+            catch
+            {
+                // Process already exited.
+            }
+        }, process);
+
+        var stdOutTask = process.StandardOutput.ReadToEndAsync();
+        var stdErrTask = process.StandardError.ReadToEndAsync();
+        await Task.WhenAll(stdOutTask, stdErrTask, process.WaitForExitAsync()).ConfigureAwait(false);
+
+        cancellationToken.ThrowIfCancellationRequested();
+        return (process.ExitCode, await stdOutTask.ConfigureAwait(false), await stdErrTask.ConfigureAwait(false));
+    }
+
     /// <inheritdoc/>
     public async Task<string> MigrationBackupFast(CancellationToken cancellationToken)
     {
@@ -156,33 +226,52 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 
         var connectionBuilder = GetConnectionBuilder(_databaseConfiguration);
         var backupFile = Path.Combine(backupFolder, $"{key}_{connectionBuilder.Database}.sql");
+        var tmpFile = backupFile + ".tmp";
 
-        using var process = new Process
+        var args = new[]
         {
-            StartInfo = new ProcessStartInfo
-            {
-                FileName = "pg_dump",
-                Arguments = $"--host={connectionBuilder.Host} --port={connectionBuilder.Port} --username={connectionBuilder.Username} --dbname={connectionBuilder.Database} --file=\"{backupFile}\" --no-password --clean --if-exists --no-owner --no-privileges",
-                Environment = { ["PGPASSWORD"] = connectionBuilder.Password ?? string.Empty, ["PGSSLMODE"] = ToLibpqSslMode(connectionBuilder.SslMode) },
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
-            }
+            $"--host={connectionBuilder.Host}",
+            $"--port={connectionBuilder.Port}",
+            $"--username={connectionBuilder.Username}",
+            $"--dbname={connectionBuilder.Database}",
+            $"--file={tmpFile}",
+            "--no-password",
+            "--clean",
+            "--if-exists",
+            "--no-owner",
+            "--no-privileges"
+        };
+        var env = new Dictionary<string, string?>
+        {
+            ["PGPASSWORD"] = connectionBuilder.Password ?? string.Empty,
+            ["PGSSLMODE"] = ToLibpqSslMode(connectionBuilder.SslMode)
         };
 
         _logger.LogInformation("Starting PostgreSQL backup: {BackupFile}", backupFile);
-        process.Start();
-
-        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await Task.WhenAll(stdOutTask, stdErrTask, process.WaitForExitAsync(cancellationToken)).ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
+        try
         {
-            var error = await stdErrTask.ConfigureAwait(false);
-            _logger.LogError("pg_dump failed with exit code {ExitCode}: {Error}", process.ExitCode, error);
-            throw new InvalidOperationException($"pg_dump failed: {error}");
+            var (exitCode, _, error) = await RunProcessAsync("pg_dump", args, env, cancellationToken).ConfigureAwait(false);
+            if (exitCode != 0)
+            {
+                _logger.LogError("pg_dump failed with exit code {ExitCode}: {Error}", exitCode, error);
+                throw new InvalidOperationException($"pg_dump failed: {error}");
+            }
+
+            File.Move(tmpFile, backupFile, overwrite: true);
+        }
+        finally
+        {
+            if (File.Exists(tmpFile))
+            {
+                try
+                {
+                    File.Delete(tmpFile);
+                }
+                catch
+                {
+                    // Best-effort temp cleanup.
+                }
+            }
         }
 
         _logger.LogInformation("PostgreSQL backup completed successfully: {BackupFile}", backupFile);
@@ -192,8 +281,6 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     /// <inheritdoc/>
     public async Task RestoreBackupFast(string key, CancellationToken cancellationToken)
     {
-        NpgsqlConnection.ClearAllPools();
-
         var connectionBuilder = GetConnectionBuilder(_databaseConfiguration);
         var backupFile = Path.Combine(_applicationPaths.DataPath, BackupFolderName, $"{key}_{connectionBuilder.Database}.sql");
 
@@ -203,32 +290,77 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
             return;
         }
 
-        using var process = new Process
+        var preFlightConnStr = new NpgsqlConnectionStringBuilder(connectionBuilder.ToString()) { Pooling = false }.ToString();
+        await using (var preFlightConn = new NpgsqlConnection(preFlightConnStr))
         {
-            StartInfo = new ProcessStartInfo
+            await preFlightConn.OpenAsync(cancellationToken).ConfigureAwait(false);
+            await using var extCmd = preFlightConn.CreateCommand();
+            extCmd.CommandText = @"
+                SELECT e.extname, (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) AS am_superuser
+                FROM pg_extension e
+                JOIN pg_namespace n ON n.oid = e.extnamespace
+                WHERE n.nspname = 'public' AND e.extname <> 'pg_trgm';";
+            await using var reader = await extCmd.ExecuteReaderAsync(cancellationToken).ConfigureAwait(false);
+            var blocking = new List<string>();
+            while (await reader.ReadAsync(cancellationToken).ConfigureAwait(false))
             {
-                FileName = "psql",
-                Arguments = $"--host={connectionBuilder.Host} --port={connectionBuilder.Port} --username={connectionBuilder.Username} --dbname={connectionBuilder.Database} --no-password --quiet --set=ON_ERROR_STOP=1 --single-transaction --command=\"DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC;\" --file=\"{backupFile}\"",
-                Environment = { ["PGPASSWORD"] = connectionBuilder.Password ?? string.Empty, ["PGSSLMODE"] = ToLibpqSslMode(connectionBuilder.SslMode) },
-                UseShellExecute = false,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                CreateNoWindow = true
+                var isSuperuser = !reader.IsDBNull(1) && reader.GetBoolean(1);
+                if (!isSuperuser)
+                {
+                    blocking.Add(reader.GetString(0));
+                }
             }
+
+            if (blocking.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    $"Cannot restore backup safely: non-trusted extension(s) [{string.Join(", ", blocking)}] exist in schema public and role '{connectionBuilder.Username}' is not a superuser.");
+            }
+        }
+
+        NpgsqlConnection.ClearAllPools();
+
+        var env = new Dictionary<string, string?>
+        {
+            ["PGPASSWORD"] = connectionBuilder.Password ?? string.Empty,
+            ["PGSSLMODE"] = ToLibpqSslMode(connectionBuilder.SslMode)
+        };
+        var restoreArgs = new[]
+        {
+            $"--host={connectionBuilder.Host}",
+            $"--port={connectionBuilder.Port}",
+            $"--username={connectionBuilder.Username}",
+            $"--dbname={connectionBuilder.Database}",
+            "--no-password",
+            "--quiet",
+            "--set=ON_ERROR_STOP=1",
+            "--single-transaction",
+            "--command=DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION pg_database_owner; GRANT USAGE ON SCHEMA public TO PUBLIC; COMMENT ON SCHEMA public IS 'standard public schema';",
+            $"--file={backupFile}"
         };
 
         _logger.LogInformation("Starting PostgreSQL restore from: {BackupFile}", backupFile);
-        process.Start();
-
-        var stdOutTask = process.StandardOutput.ReadToEndAsync(cancellationToken);
-        var stdErrTask = process.StandardError.ReadToEndAsync(cancellationToken);
-        await Task.WhenAll(stdOutTask, stdErrTask, process.WaitForExitAsync(cancellationToken)).ConfigureAwait(false);
-
-        if (process.ExitCode != 0)
+        var (exitCode, _, error) = await RunProcessAsync("psql", restoreArgs, env, cancellationToken).ConfigureAwait(false);
+        if (exitCode != 0)
         {
-            var error = await stdErrTask.ConfigureAwait(false);
-            _logger.LogError("psql restore failed with exit code {ExitCode}: {Error}", process.ExitCode, error);
+            _logger.LogError("psql restore failed with exit code {ExitCode}: {Error}", exitCode, error);
             throw new InvalidOperationException($"psql restore failed: {error}");
+        }
+
+        var analyzeArgs = new[]
+        {
+            $"--host={connectionBuilder.Host}",
+            $"--port={connectionBuilder.Port}",
+            $"--username={connectionBuilder.Username}",
+            $"--dbname={connectionBuilder.Database}",
+            "--no-password",
+            "--quiet",
+            "--command=ANALYZE;"
+        };
+        var (analyzeExit, _, analyzeErr) = await RunProcessAsync("psql", analyzeArgs, env, cancellationToken).ConfigureAwait(false);
+        if (analyzeExit != 0)
+        {
+            _logger.LogWarning("Post-restore ANALYZE failed with exit code {ExitCode}: {Error}", analyzeExit, analyzeErr);
         }
 
         _logger.LogInformation("PostgreSQL restore completed successfully from: {BackupFile}", backupFile);
@@ -348,30 +480,46 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 
         public Expression QueryCompilationStarting(Expression queryExpression, QueryExpressionEventData eventData)
         {
+            var outermostTake = FindOutermostTake(queryExpression);
             var analyzer = new QueryAnalyzerVisitor();
             analyzer.Visit(queryExpression);
 
-            var useSingleQuery = analyzer.HasTake && analyzer.IncludeCount is >= 2 and <= 4 && !analyzer.HasHeavyInclude;
-            return new AdaptiveQueryVisitor(useSingleQuery).Visit(queryExpression);
+            var useSingleQuery = outermostTake is not null && analyzer.IncludeCount is >= 2 and <= 4 && !analyzer.HasHeavyInclude;
+            return new AdaptiveQueryVisitor(useSingleQuery, useSingleQuery ? outermostTake : null).Visit(queryExpression);
+        }
+
+        private static MethodCallExpression? FindOutermostTake(Expression root)
+        {
+            for (var current = root as MethodCallExpression;
+                 current is not null && current.Arguments.Count > 0;
+                 current = current.Arguments[0] as MethodCallExpression)
+            {
+                if (current.Method.DeclaringType == typeof(Queryable) &&
+                    current.Method.Name == nameof(Queryable.Take) &&
+                    current.Type.IsGenericType)
+                {
+                    var elementType = current.Type.GetGenericArguments()[0];
+                    if (elementType.IsClass && elementType != typeof(string))
+                    {
+                        return current;
+                    }
+                }
+            }
+
+            return null;
         }
 
         private sealed class QueryAnalyzerVisitor : ExpressionVisitor
         {
-            public bool HasTake { get; private set; }
-
             public int IncludeCount { get; private set; }
 
             public bool HasHeavyInclude { get; private set; }
 
             protected override Expression VisitMethodCall(MethodCallExpression node)
             {
-                if (node.Method.DeclaringType == typeof(Queryable) && node.Method.Name == nameof(Queryable.Take))
-                {
-                    HasTake = true;
-                }
-                else if (node.Method.DeclaringType == typeof(EntityFrameworkQueryableExtensions) &&
-                         (node.Method.Name == nameof(EntityFrameworkQueryableExtensions.Include) ||
-                          node.Method.Name == nameof(EntityFrameworkQueryableExtensions.ThenInclude)))
+                if (node.Method.DeclaringType == typeof(EntityFrameworkQueryableExtensions) &&
+                    (node.Method.Name == nameof(EntityFrameworkQueryableExtensions.Include) ||
+                     node.Method.Name == nameof(EntityFrameworkQueryableExtensions.ThenInclude)))
                 {
                     IncludeCount++;
                     if (node.Arguments.Count > 1)
@@ -396,11 +544,12 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
         private sealed class AdaptiveQueryVisitor : ExpressionVisitor
         {
             private readonly bool _useSingleQuery;
-            private bool _wrappedSingleQuery;
+            private readonly MethodCallExpression? _targetTake;
 
-            public AdaptiveQueryVisitor(bool useSingleQuery)
+            public AdaptiveQueryVisitor(bool useSingleQuery, MethodCallExpression? targetTake)
             {
                 _useSingleQuery = useSingleQuery;
+                _targetTake = targetTake;
             }
 
             protected override Expression VisitMethodCall(MethodCallExpression node)
@@ -422,18 +571,11 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                     }
                 }
 
-                if (_useSingleQuery && !_wrappedSingleQuery &&
-                    node.Method.DeclaringType == typeof(Queryable) &&
-                    node.Method.Name == nameof(Queryable.Take) &&
-                    node.Type.IsGenericType)
+                if (_targetTake is not null && ReferenceEquals(node, _targetTake))
                 {
                     var elementType = node.Type.GetGenericArguments()[0];
-                    if (elementType.IsClass && elementType != typeof(string))
-                    {
-                        _wrappedSingleQuery = true;
-                        var visitedTake = base.VisitMethodCall(node);
-                        return Expression.Call(AsSingleQueryMethod.MakeGenericMethod(elementType), visitedTake);
-                    }
+                    var visitedTake = base.VisitMethodCall(node);
+                    return Expression.Call(AsSingleQueryMethod.MakeGenericMethod(elementType), visitedTake);
                 }
 
                 return base.VisitMethodCall(node);
@@ -443,7 +585,18 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 
     private void EnsurePostgresOptimizations(string connectionString)
     {
-        if (Interlocked.CompareExchange(ref _optimizationsVerified, 1, 0) != 0)
+        if (Volatile.Read(ref _coreOptState) == 2)
+        {
+            EnsurePostgresIndexesAsync(connectionString);
+            return;
+        }
+
+        if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _nextCoreAttemptTicks))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _coreOptState, 1, 0) != 0)
         {
             return;
         }
@@ -458,7 +611,8 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                 checkCmd.CommandText = "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'BaseItemProviders');";
                 if (checkCmd.ExecuteScalar() is not true)
                 {
-                    Interlocked.Exchange(ref _optimizationsVerified, 0);
+                    Interlocked.Exchange(ref _nextCoreAttemptTicks, DateTime.UtcNow.AddSeconds(5).Ticks);
+                    Volatile.Write(ref _coreOptState, 0);
                     return;
                 }
             }
@@ -472,24 +626,24 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                     CREATE OR REPLACE FUNCTION public.min_uuid_state(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 < $2 THEN $1 ELSE $2 END';
                     CREATE OR REPLACE FUNCTION public.max_uuid_state(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 > $2 THEN $1 ELSE $2 END';
 
-                    CREATE OR REPLACE FUNCTION trg_fn_clean_duplicate_providers() RETURNS TRIGGER AS $$
+                    CREATE OR REPLACE FUNCTION public.trg_fn_clean_duplicate_providers() RETURNS TRIGGER AS $$
                     BEGIN
                         PERFORM pg_advisory_xact_lock(hashtext(NEW.""ItemId""::text), hashtext(NEW.""ProviderId""));
-                        DELETE FROM ""BaseItemProviders"" WHERE ""ItemId"" = NEW.""ItemId"" AND ""ProviderId"" = NEW.""ProviderId"";
+                        DELETE FROM public.""BaseItemProviders"" WHERE ""ItemId"" = NEW.""ItemId"" AND ""ProviderId"" = NEW.""ProviderId"";
                         RETURN NEW;
                     END; $$ LANGUAGE plpgsql;
 
-                    CREATE OR REPLACE FUNCTION trg_fn_clean_duplicate_keyframedata() RETURNS TRIGGER AS $$
+                    CREATE OR REPLACE FUNCTION public.trg_fn_clean_duplicate_keyframedata() RETURNS TRIGGER AS $$
                     BEGIN
                         PERFORM pg_advisory_xact_lock(hashtext(NEW.""ItemId""::text), 1);
-                        DELETE FROM ""KeyframeData"" WHERE ""ItemId"" = NEW.""ItemId"";
+                        DELETE FROM public.""KeyframeData"" WHERE ""ItemId"" = NEW.""ItemId"";
                         RETURN NEW;
                     END; $$ LANGUAGE plpgsql;
 
-                    CREATE OR REPLACE FUNCTION trg_fn_clean_duplicate_userdata() RETURNS TRIGGER AS $$
+                    CREATE OR REPLACE FUNCTION public.trg_fn_clean_duplicate_userdata() RETURNS TRIGGER AS $$
                     BEGIN
                         PERFORM pg_advisory_xact_lock(hashtext(NEW.""ItemId""::text || NEW.""CustomDataKey""), hashtext(NEW.""UserId""::text));
-                        DELETE FROM ""UserData"" WHERE ""ItemId"" = NEW.""ItemId"" AND ""UserId"" = NEW.""UserId"" AND ""CustomDataKey"" = NEW.""CustomDataKey"";
+                        DELETE FROM public.""UserData"" WHERE ""ItemId"" = NEW.""ItemId"" AND ""UserId"" = NEW.""UserId"" AND ""CustomDataKey"" = NEW.""CustomDataKey"";
                         RETURN NEW;
                     END; $$ LANGUAGE plpgsql;
 
@@ -519,94 +673,142 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                         END IF;
                         IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'KeyframeData') THEN
                             IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_clean_duplicate_keyframedata') THEN
-                                CREATE TRIGGER trg_clean_duplicate_keyframedata BEFORE INSERT ON ""KeyframeData"" FOR EACH ROW EXECUTE FUNCTION trg_fn_clean_duplicate_keyframedata();
+                                CREATE TRIGGER trg_clean_duplicate_keyframedata BEFORE INSERT ON public.""KeyframeData"" FOR EACH ROW EXECUTE FUNCTION public.trg_fn_clean_duplicate_keyframedata();
                             END IF;
                         END IF;
                         IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_clean_duplicate_providers') THEN
-                            CREATE TRIGGER trg_clean_duplicate_providers BEFORE INSERT ON ""BaseItemProviders"" FOR EACH ROW EXECUTE FUNCTION trg_fn_clean_duplicate_providers();
+                            CREATE TRIGGER trg_clean_duplicate_providers BEFORE INSERT ON public.""BaseItemProviders"" FOR EACH ROW EXECUTE FUNCTION public.trg_fn_clean_duplicate_providers();
                         END IF;
                         IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = 'UserData') THEN
                             IF NOT EXISTS (SELECT 1 FROM pg_trigger WHERE tgname = 'trg_clean_duplicate_userdata') THEN
-                                CREATE TRIGGER trg_clean_duplicate_userdata BEFORE INSERT ON ""UserData"" FOR EACH ROW EXECUTE FUNCTION trg_fn_clean_duplicate_userdata();
+                                CREATE TRIGGER trg_clean_duplicate_userdata BEFORE INSERT ON public.""UserData"" FOR EACH ROW EXECUTE FUNCTION public.trg_fn_clean_duplicate_userdata();
                             END IF;
                             IF NOT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = 'public' AND c.relname = 'UserData' AND c.reloptions IS NOT NULL) THEN
-                                ALTER TABLE ""UserData"" SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_cost_limit = 1000);
+                                ALTER TABLE public.""UserData"" SET (autovacuum_vacuum_scale_factor = 0.02, autovacuum_vacuum_cost_limit = 1000);
                             END IF;
                         END IF;
                     END $$;";
                 cmd.ExecuteNonQuery();
             }
 
-            var invalidIndexes = new List<string>();
-            using (var invCmd = conn.CreateCommand())
-            {
-                invCmd.CommandText = @"
-                    SELECT c.relname
-                    FROM pg_index x
-                    JOIN pg_class c ON c.oid = x.indexrelid
-                    JOIN pg_namespace n ON n.oid = c.relnamespace
-                    WHERE n.nspname = 'public'
-                      AND NOT x.indisvalid
-                      AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = x.indexrelid);";
-                using var reader = invCmd.ExecuteReader();
-                while (reader.Read())
-                {
-                    invalidIndexes.Add(reader.GetString(0));
-                }
-            }
-
-            foreach (var invalidIdx in invalidIndexes)
-            {
-                using var dropCmd = conn.CreateCommand();
-                dropCmd.CommandTimeout = 300;
-                dropCmd.CommandText = $"DROP INDEX CONCURRENTLY IF EXISTS \"{invalidIdx.Replace("\"", "\"\"", StringComparison.Ordinal)}\";";
-                dropCmd.ExecuteNonQuery();
-                _logger.LogWarning("[PgSQL] Dropped invalid index {IndexName} so it can be rebuilt cleanly.", invalidIdx);
-            }
-
-            (string Table, string Sql)[] indexDefinitions =
-            {
-                ("PeopleBaseItemMap", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_peoplebaseitemmap_people_item ON ""PeopleBaseItemMap"" (""PeopleId"", ""ItemId"");"),
-                ("AncestorIds", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ancestorids_parent_item ON ""AncestorIds"" (""ParentItemId"", ""ItemId"");"),
-                ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS ""IX_BaseItems_ExtraType_OwnerId"" ON ""BaseItems"" (""ExtraType"", ""OwnerId"") WHERE ""ExtraType"" IS NOT NULL;"),
-                ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS ""IX_BaseItems_OwnerId"" ON ""BaseItems"" (""OwnerId"") WHERE ""OwnerId"" IS NOT NULL;"),
-                ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_type_name ON ""BaseItems"" (""Type"", ""Name"");"),
-                ("MediaSegments", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mediasegments_item_type ON ""MediaSegments"" (""ItemId"", ""Type"");"),
-                ("Peoples", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_peoples_lower_name_type ON ""Peoples"" (lower(""Name""), ""PersonType"");"),
-                ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_seasonid ON ""BaseItems"" (""SeasonId"", ""IsVirtualItem"") WHERE (""SeasonId"" IS NOT NULL);"),
-                ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_dedup_cover_v2 ON ""BaseItems"" (""TopParentId"", ""IsVirtualItem"", ""Type"", ""PresentationUniqueKey"") INCLUDE (""Id"", ""PrimaryVersionId"", ""SeriesId"") WHERE (""OwnerId"" IS NULL OR ""ExtraType"" IS NOT NULL);")
-            };
-
-            foreach (var (tableName, indexSql) in indexDefinitions)
-            {
-                using (var tblCmd = conn.CreateCommand())
-                {
-                    tblCmd.CommandText = $"SELECT to_regclass('public.\"{tableName}\"') IS NOT NULL;";
-                    if (tblCmd.ExecuteScalar() is not true)
-                    {
-                        continue;
-                    }
-                }
-
-                using var idxCmd = conn.CreateCommand();
-                idxCmd.CommandTimeout = 300;
-                idxCmd.CommandText = indexSql;
-                idxCmd.ExecuteNonQuery();
-            }
-
-            using (var statCmd = conn.CreateCommand())
-            {
-                statCmd.CommandTimeout = 120;
-                statCmd.CommandText = @"CREATE STATISTICS IF NOT EXISTS stat_baseitems_dedup (ndistinct, dependencies, mcv) ON ""TopParentId"", ""IsVirtualItem"", ""Type"", ""PresentationUniqueKey"" FROM ""BaseItems"";";
-                statCmd.ExecuteNonQuery();
-            }
-
-            _logger.LogInformation("[PgSQL] Verified PostgreSQL triggers, UUID aggregates, autovacuum settings, and composite indexes.");
+            Volatile.Write(ref _coreOptState, 2);
+            EnsurePostgresIndexesAsync(connectionString);
+        }
+        catch (PostgresException pgEx) when (pgEx.SqlState == "42501")
+        {
+            Volatile.Write(ref _coreOptState, 2);
+            _logger.LogWarning(pgEx, "[PgSQL] Insufficient privileges for automatic PostgreSQL DDL; skipping for this boot.");
         }
         catch (Exception ex)
         {
-            Interlocked.Exchange(ref _optimizationsVerified, 0);
-            _logger.LogWarning(ex, "[PgSQL] Could not automatically verify PostgreSQL optimizations.");
+            Interlocked.Exchange(ref _nextCoreAttemptTicks, DateTime.UtcNow.AddMinutes(30).Ticks);
+            Volatile.Write(ref _coreOptState, 0);
+            _logger.LogWarning(ex, "[PgSQL] Could not verify PostgreSQL core optimizations; retrying in 30 minutes.");
         }
+    }
+
+    private void EnsurePostgresIndexesAsync(string connectionString)
+    {
+        if (Volatile.Read(ref _indexOptState) == 2)
+        {
+            return;
+        }
+
+        if (DateTime.UtcNow.Ticks < Interlocked.Read(ref _nextIndexAttemptTicks))
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _indexOptState, 1, 0) != 0)
+        {
+            return;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await using var conn = new NpgsqlConnection(connectionString);
+                await conn.OpenAsync().ConfigureAwait(false);
+
+                var invalidIndexes = new List<string>();
+                await using (var invCmd = conn.CreateCommand())
+                {
+                    invCmd.CommandText = @"
+                        SELECT c.relname
+                        FROM pg_index x
+                        JOIN pg_class c ON c.oid = x.indexrelid
+                        JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE n.nspname = 'public'
+                          AND NOT x.indisvalid
+                          AND NOT EXISTS (SELECT 1 FROM pg_constraint con WHERE con.conindid = x.indexrelid);";
+                    await using var reader = await invCmd.ExecuteReaderAsync().ConfigureAwait(false);
+                    while (await reader.ReadAsync().ConfigureAwait(false))
+                    {
+                        invalidIndexes.Add(reader.GetString(0));
+                    }
+                }
+
+                foreach (var invalidIdx in invalidIndexes)
+                {
+                    await using var dropCmd = conn.CreateCommand();
+                    dropCmd.CommandTimeout = 600;
+                    dropCmd.CommandText = $"DROP INDEX CONCURRENTLY IF EXISTS public.\"{invalidIdx.Replace("\"", "\"\"", StringComparison.Ordinal)}\";";
+                    await dropCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+                    _logger.LogWarning("[PgSQL] Dropped invalid index {IndexName} so it can be rebuilt cleanly.", invalidIdx);
+                }
+
+                (string Table, string Sql)[] indexDefinitions =
+                {
+                    ("PeopleBaseItemMap", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_peoplebaseitemmap_people_item ON public.""PeopleBaseItemMap"" (""PeopleId"", ""ItemId"");"),
+                    ("AncestorIds", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_ancestorids_parent_item ON public.""AncestorIds"" (""ParentItemId"", ""ItemId"");"),
+                    ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS ""IX_BaseItems_ExtraType_OwnerId"" ON public.""BaseItems"" (""ExtraType"", ""OwnerId"") WHERE ""ExtraType"" IS NOT NULL;"),
+                    ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS ""IX_BaseItems_OwnerId"" ON public.""BaseItems"" (""OwnerId"") WHERE ""OwnerId"" IS NOT NULL;"),
+                    ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_type_name ON public.""BaseItems"" (""Type"", ""Name"");"),
+                    ("MediaSegments", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_mediasegments_item_type ON public.""MediaSegments"" (""ItemId"", ""Type"");"),
+                    ("Peoples", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_peoples_lower_name_type ON public.""Peoples"" (lower(""Name""), ""PersonType"");"),
+                    ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_seasonid ON public.""BaseItems"" (""SeasonId"", ""IsVirtualItem"") WHERE (""SeasonId"" IS NOT NULL);"),
+                    ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_dedup_cover_v2 ON public.""BaseItems"" (""TopParentId"", ""IsVirtualItem"", ""Type"", ""PresentationUniqueKey"") INCLUDE (""Id"", ""PrimaryVersionId"", ""SeriesId"") WHERE (""OwnerId"" IS NULL OR ""ExtraType"" IS NOT NULL);")
+                };
+
+                foreach (var (tableName, indexSql) in indexDefinitions)
+                {
+                    await using (var tblCmd = conn.CreateCommand())
+                    {
+                        tblCmd.CommandText = $"SELECT to_regclass('public.\"{tableName}\"') IS NOT NULL;";
+                        if (await tblCmd.ExecuteScalarAsync().ConfigureAwait(false) is not true)
+                        {
+                            continue;
+                        }
+                    }
+
+                    await using var idxCmd = conn.CreateCommand();
+                    idxCmd.CommandTimeout = 1800;
+                    idxCmd.CommandText = indexSql;
+                    await idxCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+                }
+
+                await using (var statCmd = conn.CreateCommand())
+                {
+                    statCmd.CommandTimeout = 120;
+                    statCmd.CommandText = @"CREATE STATISTICS IF NOT EXISTS public.stat_baseitems_dedup (ndistinct, dependencies, mcv) ON ""TopParentId"", ""IsVirtualItem"", ""Type"", ""PresentationUniqueKey"" FROM public.""BaseItems"";";
+                    await statCmd.ExecuteNonQueryAsync().ConfigureAwait(false);
+                }
+
+                Volatile.Write(ref _indexOptState, 2);
+                _logger.LogInformation("[PgSQL] Verified PostgreSQL triggers, UUID aggregates, autovacuum settings, and composite indexes.");
+            }
+            catch (PostgresException pgEx) when (pgEx.SqlState == "42501")
+            {
+                Volatile.Write(ref _indexOptState, 2);
+                _logger.LogWarning(pgEx, "[PgSQL] Insufficient privileges for automatic PostgreSQL index verification; skipping for this boot.");
+            }
+            catch (Exception ex)
+            {
+                Interlocked.Exchange(ref _nextIndexAttemptTicks, DateTime.UtcNow.AddMinutes(30).Ticks);
+                Volatile.Write(ref _indexOptState, 0);
+                _logger.LogWarning(ex, "[PgSQL] Could not verify PostgreSQL indexes; retrying in 30 minutes.");
+            }
+        });
     }
 }
