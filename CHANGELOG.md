@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.4-7
+* **Hardened GitHub Actions CI & Smoke Testing:** Isolated tag-push concurrency groups (`docker-publish-<tag>` vs `rolling`) so queued releases can never be silently cancelled; upgraded all workflow actions to Node 24 majors (`checkout@v7`, `setup-buildx-action@v4`, `login-action@v4`, `build-push-action@v7`, `action-gh-release@v3`); added `paths-ignore` for Markdown/LICENSE edits; added a pre-push container smoke test (`pg_dump`/`psql` 18.x, `tini`, `bash -n /entrypoint.sh`, plugin DLL pruning check); and synchronized weekly `APT_REFRESH` build-args across smoke and push builds (plus `ignore-error=true` on GHA cache export).
+* **Off-Thread Optimization Guard with Backoff:** Split `EnsurePostgresOptimizations` into fast core DDL + off-thread background `CONCURRENTLY` index verification, added 3-state tracking with a 30-minute retry cooldown on transient errors, skipped retries on `42501` insufficient-privilege errors, explicitly schema-qualified `public.` trigger functions/tables, and bumped `RunScheduledOptimisation` (`VACUUM ANALYZE`) timeout to 30 minutes.
+* **Hardened Backup & Restore:** Replaced shell-quoted `Arguments` with `ProcessStartInfo.ArgumentList`, added cancellation-safe process termination (`Kill(entireProcessTree: true)` without masking `OperationCanceledException` behind pipe-close `IOException`), wrote `pg_dump` backups atomically via `.sql.tmp`, added a non-pooled pre-flight extension/superuser check before `DROP SCHEMA public CASCADE`, preserved the standard `public` schema comment, and added post-restore `ANALYZE`.
+* **Hardened Query Interceptor & Reflection:** Restricted `ForceSplitQueryInterceptor` to walk only the outer `Arguments[0]` operator chain so nested subquery `Take` calls never trigger `AsSingleQuery`; explicitly bound `ReverseNullOrdering(bool)` via Reflection with a one-time warning if missing.
+* **Container & Tooling Cleanup:** Set jemalloc `muzzy_decay_ms:0` to match jemalloc 5.3 immediate purge defaults and updated `.config/dotnet-tools.json` `dotnet-ef` from `9.0.11` to `10.0.3`.
+
 ## 12.4-6
 * **Added `tini` as PID 1** (`ENTRYPOINT ["/usr/bin/tini", "--", "/entrypoint.sh"]`) to automatically reap orphaned `ffmpeg`/`ffprobe`/`pg_dump` zombie processes while cleanly forwarding `SIGTERM`.
 * **Tuned `jemalloc` (`MALLOC_CONF="background_thread:true,dirty_decay_ms:5000,muzzy_decay_ms:5000"`)** so native RAM freed after large scans and image decoding returns to the host OS within 5 seconds when idle.
