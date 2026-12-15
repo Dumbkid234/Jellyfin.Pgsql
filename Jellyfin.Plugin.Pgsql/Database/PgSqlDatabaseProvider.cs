@@ -33,6 +33,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     private static long _nextIndexAttemptTicks;
     private static int _reverseNullLogged;
     private static string? _optConnString;
+    private static int _scheduledOptRunning;
     private readonly ILogger<PgSqlDatabaseProvider> _logger;
     private readonly IApplicationPaths _applicationPaths;
     private DatabaseConfigurationOptions? _databaseConfiguration;
@@ -116,6 +117,53 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 
     /// <inheritdoc/>
     public async Task RunScheduledOptimisation(CancellationToken cancellationToken)
+    {
+        Interlocked.Exchange(ref _scheduledOptRunning, 1);
+        try
+        {
+            await RunScheduledOptimisationCore(cancellationToken).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _scheduledOptRunning, 0);
+        }
+    }
+
+    /// <inheritdoc/>
+    public async Task RefreshStatistics(CancellationToken cancellationToken)
+    {
+        // Jellyfin calls this after every library scan. Plain ANALYZE (no VACUUM) so new items are planned on current
+        // statistics right away instead of at the next 6-hourly "Optimize database" run. Stage B's CONCURRENTLY index
+        // builds and the scheduled VACUUM ANALYZE hold the same SHARE UPDATE EXCLUSIVE lock and refresh statistics
+        // themselves, so skip while either runs; lock_timeout keeps it from queueing behind anything else.
+        if (DbContextFactory is null || Volatile.Read(ref _indexOptState) == 1 || Volatile.Read(ref _scheduledOptRunning) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            var context = await DbContextFactory.CreateDbContextAsync(cancellationToken).ConfigureAwait(false);
+            await using (context.ConfigureAwait(false))
+            {
+                if (!context.Database.IsNpgsql()
+                    || !await context.BaseItems.AnyAsync(e => !e.IsFolder && e.Type != "PLACEHOLDER", cancellationToken).ConfigureAwait(false))
+                {
+                    return;
+                }
+
+                context.Database.SetCommandTimeout(TimeSpan.FromMinutes(10));
+                await context.Database.ExecuteSqlRawAsync("SET lock_timeout = '5s'; ANALYZE; RESET lock_timeout;", cancellationToken).ConfigureAwait(false);
+                _logger.LogInformation("[PgSQL] Refreshed planner statistics after library scan (ANALYZE)");
+            }
+        }
+        catch (PostgresException ex) when (ex.SqlState == "55P03")
+        {
+            _logger.LogInformation("[PgSQL] Skipped post-scan ANALYZE: a table was busy (lock_timeout); autovacuum and the scheduled optimisation will cover it");
+        }
+    }
+
+    private async Task RunScheduledOptimisationCore(CancellationToken cancellationToken)
     {
         var optConnString = Volatile.Read(ref _optConnString);
         if (optConnString is not null)
