@@ -1,5 +1,9 @@
 # Changelog
 
+## 12.4-9
+* **Paged Library Listing Rewrite (`PagedDistinctRewriteInterceptor`):** Jellyfin pages item lists as `SELECT DISTINCT` over every `BaseItems` column (a no-op: every row carries the primary key) sorted by `SortName`/`Id` with `LIMIT`/`OFFSET`, which made PostgreSQL hash and sort every matching ~1.5 KB row per page (~1.2 s and ~60 MB of temp files per page; ~480 GB of temp writes in 4 days on a 228k-item library). A `DbCommandInterceptor` now rewrites exactly that SQL shape into "sort the keys, then fetch the page" (identical rows and order; verified with `EXPLAIN ANALYZE` and a row-for-row comparison on the live database). Any other SQL passes through untouched.
+* **New `idx_baseitems_sortname_id`:** `("SortName" NULLS FIRST, "Id" NULLS FIRST) INCLUDE ("Type", "IsVirtualItem", "MediaType", "IsFolder")` turns the key sort into an index-only ordered scan: 1,194 ms -> 9.7 ms at `OFFSET 40000`, 0.9 ms on page 1 (26 MB). Created `CONCURRENTLY` by Stage B like the other managed indexes.
+
 ## 12.4-8
 * **Scheduled DB Optimization Self-Repair:** Cached the PostgreSQL connection string in `PgSqlDatabaseProvider` and wired `RunScheduledOptimisation` ("Optimize database") to reset optimization states/cooldowns, run Stage A, and **await** Stage B (`EnsurePostgresIndexesAsync`, cancellation-aware) *before* `VACUUM ANALYZE`—eliminating `SHARE UPDATE EXCLUSIVE` lock contention while ensuring transient boot failures, fresh DBs, or table-recreating migrations self-heal without a restart.
 * **Convention-Level UTC DateTime Conversion:** Added `UtcDateTimeConverter` in `ConfigureConventions` (`Properties<DateTime>()`, which covers both `DateTime` and `DateTime?`) so `DateTime` properties added by Jellyfin's `ApplyConfigurationsFromAssembly` after `OnModelCreating` are always UTC-converted.
