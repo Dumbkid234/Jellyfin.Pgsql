@@ -93,7 +93,10 @@ internal sealed class PagedDistinctRewriteInterceptor : DbCommandInterceptor
         if (rewritten is not null)
         {
             command.CommandText = rewritten;
+            return;
         }
+
+        PeopleQueryRewrite.TryRewrite(command);
     }
 
     /// <summary>Returns the rewritten SQL, or <c>null</c> when nothing in the text is one of the handled shapes.</summary>
