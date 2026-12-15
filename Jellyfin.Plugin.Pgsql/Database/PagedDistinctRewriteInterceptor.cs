@@ -73,6 +73,20 @@ internal sealed class PagedDistinctRewriteInterceptor : DbCommandInterceptor
         return ValueTask.FromResult(result);
     }
 
+    /// <inheritdoc/>
+    public override InterceptionResult<object> ScalarExecuting(DbCommand command, CommandEventData eventData, InterceptionResult<object> result)
+    {
+        Rewrite(command);
+        return result;
+    }
+
+    /// <inheritdoc/>
+    public override ValueTask<InterceptionResult<object>> ScalarExecutingAsync(DbCommand command, CommandEventData eventData, InterceptionResult<object> result, CancellationToken cancellationToken = default)
+    {
+        Rewrite(command);
+        return ValueTask.FromResult(result);
+    }
+
     private static void Rewrite(DbCommand command)
     {
         var rewritten = TryRewrite(command.CommandText);
@@ -85,7 +99,10 @@ internal sealed class PagedDistinctRewriteInterceptor : DbCommandInterceptor
     /// <summary>Returns the rewritten SQL, or <c>null</c> when nothing in the text is one of the handled shapes.</summary>
     internal static string? TryRewrite(string? sql)
     {
-        return TryRewritePage(sql) ?? TryDropNoOpDistinct(sql);
+        return TryRewritePage(sql)
+            ?? TryDropNoOpDistinct(sql)
+            ?? GroupedListingRewrite.TryRewriteCount(sql)
+            ?? GroupedListingRewrite.TryRewritePage(sql);
     }
 
     /// <summary>

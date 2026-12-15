@@ -1,5 +1,12 @@
 # Changelog
 
+## 12.4-13
+* **Grouped Listing Rewrite (`GroupedListingRewrite`):** Library listings with alternate versions collapsed select `b."Id" IN (SELECT COALESCE(min(b0."Id") FILTER (...), min(b0."Id")) FROM "BaseItems" AS b0 WHERE ... GROUP BY b0."PresentationUniqueKey")`. PostgreSQL can't estimate the group count (it assumes 200), so it read the full row of every winner (40,915 in a 41k-episode library) before counting or sorting: the paged and count variants were Jellyfin's single largest database cost (~4.7 hours of database time in 4 days, ~30,000 pages at 400-460 ms plus ~31,000 counts). Two exact rewrites in the existing interceptor (now also on `ExecuteScalar`):
+  * **Count:** every group yields exactly one existing id and no id is in two groups, so `count(*) ... WHERE b."Id" IN (G)` becomes `count(*) FROM (G)`: 87 ms -> 26 ms (episodes), 3.3 ms -> 1.4 ms (movies).
+  * **Page:** the page is picked on `Id` + the ORDER BY columns of the winners, then only that page's full rows are joined back: 185 ms -> 105 ms (page 1) and 250 ms -> 164 ms (`OFFSET 5000`) on episodes, with the new `idx_baseitems_id_sortkeys` (`("Id") INCLUDE ("SortName", "Name")`, 18 MB) making the key lookups index-only.
+  * Verified against the live database on 4 libraries x 4 offsets, with and without the parental-rating filters: identical rows in identical order (full joined result compared by `md5`), identical counts. Only the exact grouping shape is touched (balanced parentheses, `GROUP BY b0."PresentationUniqueKey"` at the end, no reference to the outer alias); anything else passes through.
+* **Managed indexes:** now 12 (`idx_baseitems_id_sortkeys` added; created `CONCURRENTLY` by Stage B).
+
 ## 12.4-12
 * **Provider-ID Lookup Index (`idx_baseitemproviders_pair`):** Jellyfin finds items by external id (`Tvdb:81189`, `Tmdb:603`, ...) with `EXISTS (SELECT 1 FROM "BaseItemProviders" WHERE "ItemId" = b."Id" AND "ProviderId" || ':' || "ProviderValue" = $x)`. The concatenation can't use `IX_BaseItemProviders_ProviderId_ProviderValue_ItemId`, so every lookup walked all items of the requested type and probed their providers: ~35 ms each, and with its four split-query siblings about 510,000 such queries (~5 hours of database time) in 4 days on a 229k-item library. A btree on that exact expression (`(("ProviderId" || ':') || "ProviderValue"), "ItemId"`, 49 MB) turns it into a direct index hit: 24 ms -> 0.2 ms (series), 0.13 ms (movies). Created `CONCURRENTLY` by Stage B with the other managed indexes (now 11).
 
