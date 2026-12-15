@@ -846,6 +846,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
                     ("Peoples", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_peoples_lower_name_type ON public.""Peoples"" (lower(""Name""), ""PersonType"");"),
                     ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_seasonid ON public.""BaseItems"" (""SeasonId"", ""IsVirtualItem"") WHERE (""SeasonId"" IS NOT NULL);"),
                     ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_sortname_id ON public.""BaseItems"" (""SortName"" NULLS FIRST, ""Id"" NULLS FIRST) INCLUDE (""Type"", ""IsVirtualItem"", ""MediaType"", ""IsFolder"");"),
+                    ("BaseItemProviders", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitemproviders_pair ON public.""BaseItemProviders"" (((""ProviderId"" || ':') || ""ProviderValue""), ""ItemId"");"),
                     ("BaseItems", @"CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_baseitems_dedup_cover_v2 ON public.""BaseItems"" (""TopParentId"", ""IsVirtualItem"", ""Type"", ""PresentationUniqueKey"") INCLUDE (""Id"", ""PrimaryVersionId"", ""SeriesId"") WHERE (""OwnerId"" IS NULL OR ""ExtraType"" IS NOT NULL);")
                 };
 
