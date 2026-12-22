@@ -76,6 +76,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
         _logger.LogInformation("PostgreSQL connection string: {ConnectionString}", safeConn);
 
         _optConnString = connectionBuilder.ToString();
+        OrphanItemValueCleanup.Instance.Configure(_optConnString, _logger);
         EnsurePostgresOptimizations(_optConnString, runIndexesInBackground: true);
 
         options
@@ -104,7 +105,7 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 
                 pgSqlOptions.CommandTimeout(connectionBuilder.CommandTimeout);
             })
-            .AddInterceptors(ForceSplitQueryInterceptor.Instance, PagedDistinctRewriteInterceptor.Instance)
+            .AddInterceptors(ForceSplitQueryInterceptor.Instance, PagedDistinctRewriteInterceptor.Instance, ItemValueReuseInterceptor.Instance, OrphanItemValueCleanup.Instance)
             .ConfigureWarnings(w => w.Ignore(RelationalEventId.MultipleCollectionIncludeWarning));
 
         var enableSensitiveDataLogging = GetCustomDatabaseOption(customOptions, "EnableSensitiveDataLogging", e => e.Equals(bool.TrueString, StringComparison.OrdinalIgnoreCase), () => false);
@@ -175,6 +176,15 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
             if (EnsurePostgresOptimizations(optConnString, runIndexesInBackground: false))
             {
                 await EnsurePostgresIndexesAsync(optConnString, cancellationToken).ConfigureAwait(false);
+            }
+
+            try
+            {
+                await OrphanItemValueCleanup.RunAsync(optConnString, cancellationToken).ConfigureAwait(false);
+            }
+            catch (NpgsqlException ex)
+            {
+                _logger.LogWarning(ex, "[PgSQL] Unused item value cleanup failed; will retry at the next optimisation");
             }
 
             await RebuildBloatedIndexesAsync(optConnString, cancellationToken).ConfigureAwait(false);
