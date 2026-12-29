@@ -13,5 +13,7 @@ category: "General"
 owner: "jellyfin"
 artifacts:
 - "Jellyfin.Plugin.Pgsql.dll"
+- "Npgsql.dll"
+- "Npgsql.EntityFrameworkCore.PostgreSQL.dll"
 changelog: >
   Initial PostgreSQL database provider implementation

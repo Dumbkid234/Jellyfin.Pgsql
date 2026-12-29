@@ -1,6 +1,24 @@
+-- Copies a Jellyfin database from SQLite to PostgreSQL. The README explains the steps before and after.
+-- pgloader fills in the POSTGRES_* values from the environment.
 load database
     from sqlite:///config/data/jellyfin.db
-    into pgsql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@${POSTGRES_HOST}:${POSTGRES_PORT}/${POSTGRES_DB}
+    into pgsql://{{POSTGRES_USER}}:{{POSTGRES_PASSWORD}}@{{POSTGRES_HOST}}:{{POSTGRES_PORT}}/{{POSTGRES_DB}}
 
 with quote identifiers, data only, truncate, drop indexes
-excluding table names like '__EFMigrationsHistory'
+excluding table names like '__EFMigrations%', 'sqlite_%'
+
+-- SQLite keeps the keyframe list as JSON text, which PostgreSQL does not accept as an array.
+before load do
+$$ alter table "KeyframeData" alter column "KeyframeTicks" type text using "KeyframeTicks"::text; $$
+
+after load do
+$$ alter table "KeyframeData" alter column "KeyframeTicks" type bigint[] using translate("KeyframeTicks", '[]', '{}')::bigint[]; $$,
+-- Continue after the copied ids. Otherwise new devices, users and activity entries start at 1 again and collide.
+$$ do $reset$
+declare c record;
+begin
+    for c in select table_name, column_name from information_schema.columns where table_schema = 'public' and is_identity = 'YES' loop
+        execute format('select setval(pg_get_serial_sequence(%L, %L), max(%I)) from %I', quote_ident(c.table_name), c.column_name, c.column_name, c.table_name);
+    end loop;
+end $reset$; $$
+;

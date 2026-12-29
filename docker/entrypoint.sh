@@ -27,6 +27,11 @@ if [ -n "$POSTGRES_HOST" ]; then
     CONN_STR="Host=${POSTGRES_HOST};Port=${PGPORT};Database=${PGDATABASE};Username=${PGUSER};Pooling=true;Minimum Pool Size=10;Maximum Pool Size=50;Connection Idle Lifetime=300;Command Timeout=${PG_TIMEOUT};"
     [ -n "$POSTGRES_SSLMODE" ] && CONN_STR="${CONN_STR}SSL Mode=${POSTGRES_SSLMODE};"
 
+    # Images up to 12.4-15 wrote a path here that Jellyfin can't find, so a first start always failed
+    if [ -f "$CONFIG_DIR/database.xml" ]; then
+        sed -i 's#<PluginAssembly>PostgreSQL/Jellyfin\.Plugin\.Pgsql\.dll<#<PluginAssembly>Jellyfin.Plugin.Pgsql.dll<#' "$CONFIG_DIR/database.xml"
+    fi
+
     for TARGET_XML in "$CONFIG_DIR/database.xml" "$DATA_DIR/database.xml"; do
         if [ ! -f "$TARGET_XML" ]; then
             cat << XML > "$TARGET_XML"
@@ -34,7 +39,7 @@ if [ -n "$POSTGRES_HOST" ]; then
 <DatabaseConfigurationOptions xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema">
   <DatabaseType>PLUGIN_PROVIDER</DatabaseType>
   <CustomProviderOptions>
-    <PluginAssembly>PostgreSQL/Jellyfin.Plugin.Pgsql.dll</PluginAssembly>
+    <PluginAssembly>Jellyfin.Plugin.Pgsql.dll</PluginAssembly>
     <PluginName>PostgreSQL</PluginName>
     <ConnectionString>${CONN_STR}</ConnectionString>
   </CustomProviderOptions>

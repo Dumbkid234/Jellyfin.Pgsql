@@ -20,6 +20,8 @@ docker pull ghcr.io/dumbkid234/jellyfin.pgsql:12.4
 * **Non-MARS Query Buffering (`BufferingExecutionStrategy`):** *Why:* SQLite allows running an `UPDATE` while iterating an open `SELECT` reader (used by Jellyfin's `MigrateRatingLevels` routine), whereas PostgreSQL throws `NpgsqlOperationInProgressException`. Standard EF Core retry strategies reject Jellyfin's `BeginTransaction()` calls. `BufferingExecutionStrategy` buffers readers in RAM without rejecting user-initiated transactions.
 * **Adaptive `SingleQuery` / `SplitQuery` + `ILIKE` Interceptor:** *Why:* Global `SplitQuery` prevented 20+ GB Cartesian OOM spikes on heavy BoxSet/MediaStream scans, **but** caused paged `GET /Items?Limit=500` sweeps (like Maintainerr) to re-run the heavy `BaseItems` deduplication subquery 4–5 times per page. The adaptive interceptor runs bounded `Take(...)` queries with up to 4 lightweight includes (`UserData`, `Images`, `LinkedChildren`, `BaseItemProviders`) as `SingleQuery` (**5x–12x faster** paged sweeps), while forcing `SplitQuery` (and stripping hardcoded `.AsSingleQuery()`) on unpaged queries or heavy includes (`MediaStreams`, `Chapters`, `Trickplay`, `People`, `ItemValues`, `Attachments`). It also rewrites `EF.Functions.Like` to `NpgsqlDbFunctionsExtensions.ILike` so text search is case-insensitive like SQLite and uses GIN trigram indexes.
 * **SQLite Compatibility & `STRICT` UUID Aggregates:** *Why:* PostgreSQL sorts `NULL`s opposite to SQLite (breaking `NextUp` / `DatePlayed`), converts `DateTime.MinValue` to `-infinity` (breaking SQL date math and chapter reads), and lacks built-in `min(uuid)`/`max(uuid)` aggregates. This fork enables Npgsql `ReverseNullOrdering`, disables `-infinity` conversions (with a one-time startup migration for legacy `-infinity` rows), preserves `DateTimeKind.Unspecified` as UTC without shifting by local timezone, and installs `STRICT` `min(uuid)`/`max(uuid)` functions (**4x–10x faster** `HashAggregate`).
+* **Complete Schema From Empty (12.4-16):** *Why:* The migrations stopped at Jellyfin 10.11.6, so the plugin could not start on an empty database. They now cover everything up to 12.4, skip what a database already has, and the plugin's own triggers and indexes wait until Jellyfin has created the tables.
+* **No Text Length Limits (12.4-16):** *Why:* Jellyfin declares maximum lengths that SQLite ignores; PostgreSQL enforced them and rejected the whole row (`22001`), for example a sign-in from an app with a long version string.
 * **SQLite Sibling Plugin Bridge (`SQLitePCL.Batteries_V2.Init()`):** *Why:* When Jellyfin runs on PostgreSQL, core never initializes SQLite, causing SQLite-based plugins like **Playback Reporting** to crash with `You need to call SQLitePCL.raw.SetProvider()`. Initializing SQLite once in the provider constructor fixes all SQLite-dependent plugins automatically.
 
 ### Self-Healing Database Engine (`EnsurePostgresOptimizations`)
@@ -76,6 +78,27 @@ services:
       - 8096:8096
     restart: unless-stopped
 ~~~
+
+## New Server or Move From SQLite
+
+**New server:** create an empty database (UTF-8) and start the container with the `POSTGRES_*` variables below. The first start creates all tables; then open Jellyfin and follow its setup wizard.
+
+**Move an existing SQLite server** (it must already run Jellyfin 12.4; keep a copy of the whole config folder):
+
+1. Create an empty database, start this image once with an **empty** config folder so it creates the tables, and stop it again.
+2. Stop the old Jellyfin and copy its data with [pgloader](https://pgloader.io) and [`docker/jellyfindb.load`](docker/jellyfindb.load):
+
+   ~~~bash
+   docker run --rm --network your-network \
+     -e POSTGRES_HOST=postgres -e POSTGRES_PORT=5432 -e POSTGRES_DB=jellyfin \
+     -e POSTGRES_USER=jellyfin -e POSTGRES_PASSWORD=your_password \
+     -v /path/to/old/config:/config \
+     -v /path/to/jellyfindb.load:/jellyfindb.load:ro \
+     dimitri/pgloader:latest pgloader /jellyfindb.load
+   ~~~
+
+   The `errors` column must be 0 for every table.
+3. Start this image with the old config folder. Remove `config/database.xml` from it first, so the container writes one for PostgreSQL.
 
 ## Environment Variables
 

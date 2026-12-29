@@ -14,6 +14,8 @@ using MediaBrowser.Common.Configuration;
 using MediaBrowser.Controller.Configuration;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.EntityFrameworkCore.Diagnostics;
+using Microsoft.EntityFrameworkCore.Metadata.Conventions;
+using Microsoft.EntityFrameworkCore.Migrations;
 using Microsoft.EntityFrameworkCore.Storage.ValueConversion;
 using Microsoft.Extensions.Logging;
 using Npgsql;
@@ -27,6 +29,11 @@ namespace Jellyfin.Plugin.Pgsql.Database;
 public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 {
     private const string BackupFolderName = "PgsqlBackups";
+    private static readonly string LatestMigrationId = typeof(PgSqlDatabaseProvider).Assembly.GetTypes()
+        .Select(t => t.GetCustomAttribute<MigrationAttribute>()?.Id)
+        .Where(id => id is not null)
+        .Max(StringComparer.Ordinal)!;
+
     private static int _coreOptState;
     private static long _nextCoreAttemptTicks;
     private static int _indexOptState;
@@ -77,7 +84,16 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
 
         _optConnString = connectionBuilder.ToString();
         OrphanItemValueCleanup.Instance.Configure(_optConnString, _logger);
-        EnsurePostgresOptimizations(_optConnString, runIndexesInBackground: true);
+        if (IsSchemaCurrent(_optConnString))
+        {
+            EnsurePostgresOptimizations(_optConnString, runIndexesInBackground: true);
+        }
+        else
+        {
+            // Empty or older database: Jellyfin creates or updates the tables right after this. Doing it now would add
+            // indexes the migrations are about to create themselves, or find no tables at all.
+            _ = OptimizeAfterMigrationsAsync(_optConnString);
+        }
 
         options
             .UseNpgsql(connectionBuilder.ToString(), pgSqlOptions =>
@@ -336,6 +352,11 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
     public void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         configurationBuilder.Properties<DateTime>().HaveConversion<UtcDateTimeConverter>();
+
+        // Jellyfin's entities declare maximum lengths that SQLite ignores, so longer values do reach the database (a 48
+        // character app version from a Seerr development build). PostgreSQL would reject the whole row (22001).
+        configurationBuilder.Conventions.Remove<MaxLengthAttributeConvention>();
+        configurationBuilder.Conventions.Remove<StringLengthAttributeConvention>();
     }
 
     private static async Task<(int ExitCode, string StdOut, string StdErr)> RunProcessAsync(
@@ -764,6 +785,52 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
         }
     }
 
+    /// <summary>
+    /// Whether the newest migration of this plugin has run. An unreachable server counts as current: the optimisations log
+    /// that and retry by themselves.
+    /// </summary>
+    private bool IsSchemaCurrent(string connectionString)
+    {
+        try
+        {
+            using var conn = new NpgsqlConnection(connectionString);
+            conn.Open();
+            using var cmd = conn.CreateCommand();
+            cmd.CommandText = "SELECT to_regclass('public.\"__EFMigrationsHistory\"') IS NOT NULL";
+            if (cmd.ExecuteScalar() is not true)
+            {
+                return false;
+            }
+
+            cmd.CommandText = "SELECT EXISTS (SELECT 1 FROM public.\"__EFMigrationsHistory\" WHERE \"MigrationId\" = @id)";
+            cmd.Parameters.AddWithValue("id", LatestMigrationId);
+            return cmd.ExecuteScalar() is true;
+        }
+        catch (NpgsqlException ex)
+        {
+            _logger.LogDebug(ex, "[PgSQL] Could not read the migration history");
+            return true;
+        }
+    }
+
+    private async Task OptimizeAfterMigrationsAsync(string connectionString)
+    {
+        _logger.LogInformation("[PgSQL] Database is new or older than this plugin; triggers and indexes are added once Jellyfin has set it up.");
+        for (var waited = 0; waited < 3600; waited += 5)
+        {
+            await Task.Delay(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            if (IsSchemaCurrent(connectionString))
+            {
+                // The guards may hold a failed attempt from while the tables were missing.
+                Interlocked.Exchange(ref _nextCoreAttemptTicks, 0);
+                EnsurePostgresOptimizations(connectionString, runIndexesInBackground: true);
+                return;
+            }
+        }
+
+        _logger.LogWarning("[PgSQL] Migrations did not finish within an hour; triggers and indexes will be added by the next \"Optimize database\" run or restart.");
+    }
+
     private bool EnsurePostgresOptimizations(string connectionString, bool runIndexesInBackground = true)
     {
         if (Volatile.Read(ref _coreOptState) == 2)
@@ -802,8 +869,16 @@ public sealed class PgSqlDatabaseProvider : IJellyfinDatabaseProvider
             {
                 cmd.CommandTimeout = 120;
                 cmd.CommandText = @"
-                    CREATE OR REPLACE FUNCTION public.uuid_smaller(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 < $2 THEN $1 ELSE $2 END';
-                    CREATE OR REPLACE FUNCTION public.uuid_larger(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 > $2 THEN $1 ELSE $2 END';
+                    DO $$
+                    BEGIN
+                        -- Other builds of this plugin create these two with named parameters, which OR REPLACE refuses to change (42P13).
+                        IF to_regprocedure('public.uuid_smaller(uuid, uuid)') IS NULL THEN
+                            CREATE FUNCTION public.uuid_smaller(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 < $2 THEN $1 ELSE $2 END';
+                        END IF;
+                        IF to_regprocedure('public.uuid_larger(uuid, uuid)') IS NULL THEN
+                            CREATE FUNCTION public.uuid_larger(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 > $2 THEN $1 ELSE $2 END';
+                        END IF;
+                    END $$;
                     CREATE OR REPLACE FUNCTION public.min_uuid_state(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 < $2 THEN $1 ELSE $2 END';
                     CREATE OR REPLACE FUNCTION public.max_uuid_state(uuid, uuid) RETURNS uuid LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS 'SELECT CASE WHEN $1 > $2 THEN $1 ELSE $2 END';
 
