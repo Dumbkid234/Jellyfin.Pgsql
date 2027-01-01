@@ -89,7 +89,8 @@ internal sealed class PagedDistinctRewriteInterceptor : DbCommandInterceptor
 
     private static void Rewrite(DbCommand command)
     {
-        var rewritten = TryRewrite(command.CommandText);
+        var fenced = DescendantCheckFence.TryRewrite(command.CommandText);
+        var rewritten = TryRewrite(fenced ?? command.CommandText) ?? fenced;
         if (rewritten is not null)
         {
             command.CommandText = rewritten;
