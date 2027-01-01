@@ -91,6 +91,7 @@ internal sealed class PagedDistinctRewriteInterceptor : DbCommandInterceptor
     {
         var fenced = DescendantCheckFence.TryRewrite(command.CommandText);
         var rewritten = TryRewrite(fenced ?? command.CommandText) ?? fenced;
+        rewritten = GroupedWinnersCte.TryRewrite(rewritten ?? command.CommandText) ?? rewritten;
         if (rewritten is not null)
         {
             command.CommandText = rewritten;

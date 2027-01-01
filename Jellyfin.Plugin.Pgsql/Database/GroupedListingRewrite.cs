@@ -155,7 +155,8 @@ internal static class GroupedListingRewrite
                 .Append("    SELECT ").Append(keyCols).Append('\n')
                 .Append("    FROM \"BaseItems\" AS k__b\n")
                 .Append("    WHERE k__b.\"Id\" IN (").Append(group).Append(")\n")
-                .Append("    ORDER BY ").Append(order.Replace("b.", "k__b.", StringComparison.Ordinal)).Append('\n')
+                .Append("    ORDER BY ").Append(order.Replace("b.", "k__b.", StringComparison.Ordinal))
+                .Append(orderCols.Contains("\"Id\"") ? "\n" : ", k__b.\"Id\" NULLS FIRST\n") // items of one name keep one order across pages
                 .Append("    ").Append(tail.Groups["page"].Value).Append('\n')
                 .Append(") AS k__ ON b.\"Id\" = k__.\"Id\"\n")
                 .Append("ORDER BY ").Append(order.Replace("b.", "k__.", StringComparison.Ordinal)).Append('\n')
@@ -168,7 +169,7 @@ internal static class GroupedListingRewrite
         }
     }
 
-    private static bool IsGroupSubquery(string group)
+    internal static bool IsGroupSubquery(string group)
     {
         return group.TrimStart().StartsWith("SELECT COALESCE(min(b0.\"Id\") FILTER (WHERE b0.\"PrimaryVersionId\" IS NULL), min(b0.\"Id\"))", StringComparison.Ordinal)
             && GroupEnd.IsMatch(group)
@@ -178,7 +179,7 @@ internal static class GroupedListingRewrite
     }
 
     /// <summary>Index of the ')' matching the '(' at <paramref name="open"/>, skipping quoted text; -1 if unbalanced.</summary>
-    private static int FindClose(string s, int open)
+    internal static int FindClose(string s, int open)
     {
         if (open < 0 || open >= s.Length || s[open] != '(')
         {
