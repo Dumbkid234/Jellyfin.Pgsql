@@ -89,16 +89,18 @@ internal sealed class PagedDistinctRewriteInterceptor : DbCommandInterceptor
 
     private static void Rewrite(DbCommand command)
     {
+        if (PeopleQueryRewrite.TryRewrite(command))
+        {
+            return;
+        }
+
         var fenced = DescendantCheckFence.TryRewrite(command.CommandText);
         var rewritten = TryRewrite(fenced ?? command.CommandText) ?? fenced;
         rewritten = GroupedWinnersCte.TryRewrite(rewritten ?? command.CommandText) ?? rewritten;
         if (rewritten is not null)
         {
             command.CommandText = rewritten;
-            return;
         }
-
-        PeopleQueryRewrite.TryRewrite(command);
     }
 
     /// <summary>Returns the rewritten SQL, or <c>null</c> when nothing in the text is one of the handled shapes.</summary>

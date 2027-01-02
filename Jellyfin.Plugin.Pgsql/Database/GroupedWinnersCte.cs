@@ -25,22 +25,24 @@ internal static class GroupedWinnersCte
         RegexOptions.CultureInvariant | RegexOptions.Compiled,
         Timeout);
 
-    private static readonly Regex UsedAlias = new(
-        @"(?<![A-Za-z0-9_""])([a-z_][a-z0-9_]*)\.""",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        Timeout);
-
-    private static readonly Regex DefinedAlias = new(
-        @"(?:""|\)) AS ([a-z_][a-z0-9_]*)(?![A-Za-z0-9_""])",
-        RegexOptions.CultureInvariant | RegexOptions.Compiled,
-        Timeout);
-
-    /// <summary>The SQL with its grouped winners in front, or <c>null</c> when there are none or anything is in doubt.</summary>
+    /// <summary>The SQL with its filter lists and grouped winners in front, or <c>null</c> when there are none.</summary>
     internal static string? TryRewrite(string? sql)
     {
-        if (sql is null
-            || !sql.StartsWith("SELECT ", StringComparison.Ordinal)
-            || !sql.Contains("GROUP BY b0.\"PresentationUniqueKey\"", StringComparison.Ordinal))
+        if (sql is null || !sql.StartsWith("SELECT ", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        var ctes = new List<string>();
+        var body = FilterListsCte.Extract(sql, ctes) ?? sql;
+        body = Extract(body, ctes) ?? body;
+        return ctes.Count == 0 ? null : "WITH " + string.Join(", ", ctes) + "\n" + body;
+    }
+
+    /// <summary>Takes the grouped winners out of the statement, or <c>null</c> when there are none or anything is in doubt.</summary>
+    private static string? Extract(string sql, List<string> ctes)
+    {
+        if (!sql.Contains("GROUP BY b0.\"PresentationUniqueKey\"", StringComparison.Ordinal))
         {
             return null;
         }
@@ -60,7 +62,7 @@ internal static class GroupedWinnersCte
                 }
 
                 var group = sql.Substring(open + 1, close - open - 1).Trim();
-                if (!GroupedListingRewrite.IsGroupSubquery(group) || !StandsAlone(group))
+                if (!GroupedListingRewrite.IsGroupSubquery(group) || !FilterListsCte.StandsAlone(group))
                 {
                     return null;
                 }
@@ -82,37 +84,16 @@ internal static class GroupedWinnersCte
             }
 
             body.Append(sql, from, sql.Length - from);
-            var result = new StringBuilder("WITH ", sql.Length + 128);
             for (var i = 0; i < groups.Count; i++)
             {
-                result.Append(i == 0 ? string.Empty : ", ").Append('g').Append(i).Append("__ (\"Id\") AS MATERIALIZED (\n").Append(groups[i]).Append("\n)");
+                ctes.Add("g" + i + "__ (\"Id\") AS MATERIALIZED (\n" + groups[i] + "\n)");
             }
 
-            return result.Append('\n').Append(body).ToString();
+            return body.ToString();
         }
         catch (RegexMatchTimeoutException)
         {
             return null;
         }
-    }
-
-    /// <summary>Whether every table alias the subquery uses is one it defines itself.</summary>
-    private static bool StandsAlone(string group)
-    {
-        var defined = new HashSet<string>(StringComparer.Ordinal);
-        foreach (Match m in DefinedAlias.Matches(group))
-        {
-            defined.Add(m.Groups[1].Value);
-        }
-
-        foreach (Match m in UsedAlias.Matches(group))
-        {
-            if (!defined.Contains(m.Groups[1].Value))
-            {
-                return false;
-            }
-        }
-
-        return true;
     }
 }
